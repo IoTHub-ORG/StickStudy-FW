@@ -2,6 +2,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_sleep.h>
+#include <driver/gpio.h>
 
 static Arduino_DataBus* s_bus = nullptr;
 Arduino_GFX* gfx = nullptr;
@@ -14,7 +15,6 @@ uint32_t g_lastActivityMs = 0;
 static Preferences s_prefs;
 static bool s_dimmed = false;
 
-// Button state tracker
 struct BtnTrack {
     uint8_t pin;
     bool down;
@@ -32,6 +32,17 @@ static BtnTrack s_btns[3] = {
 static const uint32_t DEBOUNCE_MS   = 30;
 static const uint32_t LONG_PRESS_MS = 550;
 
+static void flushButtons() {
+    uint32_t now = millis();
+    for (int i = 0; i < 3; i++) {
+        bool rawDown = (digitalRead(s_btns[i].pin) == LOW);
+        s_btns[i].down = rawDown;
+        s_btns[i].longFired = rawDown;
+        s_btns[i].downMs = now;
+        s_btns[i].lastChangeMs = now;
+    }
+}
+
 static String hashPathKey(const String& path) {
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < path.length(); i++) {
@@ -44,35 +55,36 @@ static String hashPathKey(const String& path) {
 }
 
 void halInit() {
-    // Latch battery hold pin HIGH immediately
+    // Release any deep-sleep hold on GPIO 4, then latch battery power HIGH
+    gpio_hold_dis((gpio_num_t)PIN_HOLD);
+    gpio_deep_sleep_hold_dis();
     pinMode(PIN_HOLD, OUTPUT);
     digitalWrite(PIN_HOLD, HIGH);
 
-    // M5StickC Plus2 buttons (GPIO 35/37/39 are input-only with external pull-ups)
     pinMode(PIN_BTN_A, INPUT);
     pinMode(PIN_BTN_B, INPUT);
     pinMode(PIN_BTN_C, INPUT);
     pinMode(PIN_BAT_ADC, INPUT);
+    analogReadResolution(12);
+    analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
 
-    // Backlight PWM
-    ledcSetup(LEDC_CH_BL, 5000, 8);
+    // M5StickC Plus2 backlight driver expects 256 Hz PWM (Timer 0, Ch 0)
+    ledcSetup(LEDC_CH_BL, 256, 8);
     ledcAttachPin(TFT_BL, LEDC_CH_BL);
     ledcWrite(LEDC_CH_BL, 0);
 
-    // Buzzer PWM
+    // Buzzer on separate Timer 1 (Ch 2)
     ledcSetup(LEDC_CH_BUZ, 2000, 8);
     ledcAttachPin(PIN_BUZZER, LEDC_CH_BUZ);
     ledcWrite(LEDC_CH_BUZ, 0);
 
     settingsLoad();
 
-    // Mount LittleFS (auto-format on very first boot)
     g_fsReady = LittleFS.begin(true);
     if (g_fsReady && !LittleFS.exists("/formulas")) {
         LittleFS.mkdir("/formulas");
     }
 
-    // Calibrated 0.96" ST7735S display (82x160, COL_OFS=23, ROW_OFS=0, IPS=0, BGR=1, ROT=3)
     s_bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, GFX_NOT_DEFINED, VSPI);
     gfx = new Arduino_ST7735(
         s_bus, TFT_RST, TFT_ROTATION, false /* IPS=0 */,
@@ -85,13 +97,18 @@ void halInit() {
     gfx->setTextWrap(false);
 
     halSetBrightness(cfg.brightness);
+    flushButtons();
     halResetIdleTimer();
 }
 
 void halSetBrightness(uint8_t pct) {
-    if (pct < 5) pct = 5;
+    if (pct == 0) {
+        ledcWrite(LEDC_CH_BL, 0);
+        return;
+    }
     if (pct > 100) pct = 100;
-    uint8_t duty = (uint8_t)((pct * 255) / 100);
+    // Map 1..100% into 56..255 so the Plus2 boost IC never drops out at low brightness
+    uint8_t duty = (uint8_t)(56 + ((uint16_t)pct * 199) / 100);
     ledcWrite(LEDC_CH_BL, duty);
 }
 
@@ -103,7 +120,11 @@ void halBeep(uint16_t freq, uint16_t durationMs) {
 }
 
 float halGetBatteryVoltage() {
-    uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC);
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) {
+        sum += analogReadMilliVolts(PIN_BAT_ADC);
+    }
+    float mv = (float)sum / 8.0f;
     return (mv * 2.0f) / 1000.0f;
 }
 
@@ -157,15 +178,15 @@ BtnEvent halPollButtons() {
 
 void halEnterPocketLock() {
     g_locked = true;
-    halSetBrightness(12);
+    halSetBrightness(15);
     gfx->fillScreen(COL_BLACK);
     gfx->drawRoundRect(16, 18, 128, 46, 5, themeAccentDim());
     gfx->setTextSize(1);
     gfx->setTextColor(themeAccent(), COL_BLACK);
-    gfx->setCursor(44, 28);
+    gfx->setCursor(47, 27);
     gfx->print("POCKET LOCK");
     gfx->setTextColor(COL_GRAY, COL_BLACK);
-    gfx->setCursor(28, 46);
+    gfx->setCursor(26, 43);
     gfx->print("Hold Btn A to wake");
 
     uint32_t lockStart = millis();
@@ -174,22 +195,20 @@ void halEnterPocketLock() {
         if (digitalRead(PIN_BTN_A) == LOW) {
             if (holdStart == 0) holdStart = millis();
             uint32_t held = millis() - holdStart;
-            int barW = (int)((held * 100) / 900);
+            int barW = (int)((held * 100) / 850);
             if (barW > 100) barW = 100;
-            gfx->fillRect(30, 58, barW, 3, themeAccent());
-            if (held >= 900) {
+            gfx->fillRect(30, 56, barW, 3, themeAccent());
+            if (held >= 850) {
                 g_locked = false;
                 halBeep(1800, 30);
-                // Wait for release so it doesn't trigger a click
                 while (digitalRead(PIN_BTN_A) == LOW) delay(10);
                 break;
             }
         } else {
             if (holdStart != 0) {
                 holdStart = 0;
-                gfx->fillRect(30, 58, 100, 3, COL_BLACK);
+                gfx->fillRect(30, 56, 100, 3, COL_BLACK);
             }
-            // If Auto-Sleep is enabled and locked for > 20s, drop to deep sleep
             if (cfg.sleepSec > 0 && !g_sleepInhibit && (millis() - lockStart) > 20000) {
                 halEnterDeepSleep();
             }
@@ -197,6 +216,7 @@ void halEnterPocketLock() {
         delay(20);
     }
     halSetBrightness(cfg.brightness);
+    flushButtons();
     halResetIdleTimer();
 }
 
@@ -204,9 +224,11 @@ void halEnterDeepSleep() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     gfx->fillScreen(COL_BLACK);
-    ledcWrite(LEDC_CH_BL, 0);
+    halSetBrightness(0);
     delay(150);
-    // Wake on Btn A (GPIO 37, active LOW)
+    // Keep GPIO 4 power latch HIGH in deep sleep so Btn A wakes on battery
+    gpio_hold_en((gpio_num_t)PIN_HOLD);
+    gpio_deep_sleep_hold_en();
     esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BTN_A, 0);
     esp_deep_sleep_start();
 }
@@ -215,11 +237,12 @@ void halPowerOff() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     gfx->fillScreen(COL_BLACK);
-    ledcWrite(LEDC_CH_BL, 0);
+    halSetBrightness(0);
     delay(150);
+    gpio_hold_dis((gpio_num_t)PIN_HOLD);
+    gpio_deep_sleep_hold_dis();
     digitalWrite(PIN_HOLD, LOW);
     delay(500);
-    // If USB power is attached, fall back to deep sleep
     halEnterDeepSleep();
 }
 
@@ -230,7 +253,7 @@ void halCheckIdleAndSleep() {
 
     if (!s_dimmed && idleMs >= (sleepMs * 3) / 4) {
         s_dimmed = true;
-        halSetBrightness(12);
+        halSetBrightness(15);
     }
     if (idleMs >= sleepMs) {
         if (cfg.pocketLock) {
@@ -255,7 +278,7 @@ void settingsLoad() {
     cfg.pomBreakMin = s_prefs.getUChar("pomBreak", 5);
     s_prefs.end();
     if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
-    if (cfg.brightness < 10) cfg.brightness = 85;
+    if (cfg.brightness < 15) cfg.brightness = 85;
 }
 
 void settingsSave() {
