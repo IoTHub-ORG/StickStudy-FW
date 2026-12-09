@@ -3,11 +3,9 @@
 #include "ui.h"
 #include <math.h>
 
-// Recursive-descent expression evaluator:
-// Supports +, -, *, /, ^ (right-assoc), r (sqrt prefix), unary -, parentheses ()
 class ExprParser {
 public:
-        bool eval(const String& expr, double& outVal, String& err) {
+    bool eval(const String& expr, double& outVal, String& err) {
         s = expr;
         int bal = 0;
         for (size_t i = 0; i < s.length(); i++) {
@@ -17,13 +15,10 @@ public:
         while (bal-- > 0) s += ')';
         pos = 0;
         hasErr = false;
-        
         errMsg = "";
         double v = parseAddSub();
         skipSpaces();
-        if (!hasErr && pos < (int)s.length()) {
-            setErr("Syntax Err");
-        }
+        if (!hasErr && pos < (int)s.length()) setErr("Syntax Err");
         if (hasErr || isnan(v) || isinf(v)) {
             err = hasErr ? errMsg : "Math Err";
             return false;
@@ -38,13 +33,8 @@ private:
     bool hasErr = false;
     String errMsg;
 
-    void setErr(const char* m) {
-        if (!hasErr) { hasErr = true; errMsg = m; }
-    }
-
-    void skipSpaces() {
-        while (pos < (int)s.length() && s[pos] == ' ') pos++;
-    }
+    void setErr(const char* m) { if (!hasErr) { hasErr = true; errMsg = m; } }
+    void skipSpaces() { while (pos < (int)s.length() && s[pos] == ' ') pos++; }
 
     double parseAddSub() {
         double v = parseMulDiv();
@@ -81,8 +71,7 @@ private:
         skipSpaces();
         if (!hasErr && pos < (int)s.length() && s[pos] == '^') {
             pos++;
-            double expVal = parsePower(); // right-associative
-            return pow(base, expVal);
+            return pow(base, parsePower());
         }
         return base;
     }
@@ -92,7 +81,7 @@ private:
         if (pos >= (int)s.length()) { setErr("Syntax Err"); return 0; }
         if (s[pos] == '+') { pos++; return parseUnary(); }
         if (s[pos] == '-') { pos++; return -parseUnary(); }
-        if (s[pos] == 'r') { // sqrt token
+        if (s[pos] == 'r') {
             pos++;
             double v = parseUnary();
             if (v < 0) { setErr("Neg Root"); return 0; }
@@ -138,7 +127,6 @@ static String formatResult(double v) {
 }
 
 void appCalcRun() {
-    // 4 rows x 6 cols Bruce/Launcher-style cursor grid
     static const char* LABELS[24] = {
         "7", "8", "9", "/", "^", "C",
         "4", "5", "6", "*", "rt", "<",
@@ -156,31 +144,36 @@ void appCalcRun() {
     while (true) {
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            uint16_t cBg = uiCardBg();
+            uint16_t prim = uiPrimary();
+            uint16_t sec = uiSecondary();
+            uint16_t primFg = uiContrastOn(prim);
 
-            // Display area (y: 0..23)
-            gfx->fillRect(0, 0, SCREEN_W, 23, COL_CARD);
-            gfx->drawFastHLine(0, 23, SCREEN_W, themeAccent());
+            gfx->fillScreen(bgMain);
 
-            // Expression line (replace internal 'r' with "rt" for display)
+            gfx->fillRect(0, 0, SCREEN_W, 23, cBg);
+            gfx->drawFastHLine(0, 23, SCREEN_W, prim);
+
             String dispExpr = expr;
             dispExpr.replace("r", "rt");
-            if (dispExpr.length() > 25) dispExpr = dispExpr.substring(dispExpr.length() - 25);
+            if (dispExpr.length() > 22) dispExpr = dispExpr.substring(dispExpr.length() - 22);
             gfx->setTextSize(1);
-            gfx->setTextColor(COL_GRAY, COL_CARD);
+            gfx->setTextColor(COL_GRAY, cBg);
             gfx->setCursor(3, 2);
-            gfx->print(dispExpr.length() ? dispExpr : "Calc (Hold A = Eval)");
+            gfx->print(dispExpr.length() ? dispExpr : (cfg.kbGridMode ? "B:Hor C:Ver H-A:=" : "B:Nx C:Pr H-A:="));
 
-            // Result line (right-aligned)
+            gfx->setCursor(SCREEN_W - 14, 2);
+            gfx->print(cfg.kbGridMode ? "2D" : "1D");
+
             String resShow = resultStr;
             if (resShow.length() > 24) resShow = resShow.substring(0, 24);
-            gfx->setTextColor(themeAccent(), COL_CARD);
+            gfx->setTextColor(prim, cBg);
             int16_t rx = SCREEN_W - 4 - (resShow.length() * 6);
             if (rx < 3) rx = 3;
             gfx->setCursor(rx, 13);
             gfx->print(resShow);
 
-            // 4x6 Button Grid (y: 25..81, cell: 26x13)
             for (int r = 0; r < 4; r++) {
                 for (int c = 0; c < 6; c++) {
                     int idx = r * 6 + c;
@@ -188,10 +181,10 @@ void appCalcRun() {
                     int y = 25 + r * 14;
                     bool sel = (cursor == idx);
 
-                    uint16_t bg = sel ? themeAccent() : COL_DARKGRAY;
-                    if (!sel && (idx == 22)) bg = themeAccentDim(); // '=' key highlight
-                    if (!sel && (idx == 5 || idx == 23)) bg = 0x3800; // 'C' / 'EX'
-                    uint16_t fg = sel ? COL_BLACK : COL_WHITE;
+                    uint16_t bg = sel ? prim : cBg;
+                    if (!sel && (idx == 22)) bg = sec;
+                    if (!sel && (idx == 5 || idx == 23)) bg = 0x3800;
+                    uint16_t fg = sel ? primFg : uiContrastOn(bg);
 
                     gfx->fillRoundRect(x, y, 24, 12, 2, bg);
                     gfx->setTextColor(fg, bg);
@@ -203,19 +196,9 @@ void appCalcRun() {
         }
 
         BtnEvent ev = halPollButtons();
-        if (ev == BTN_B_SHORT) {
-            cursor = (cursor + 1) % 24;
-            redraw = true;
-        } else if (ev == BTN_B_LONG) {
-            cursor = (cursor + 6) % 24; // Jump down one row
-            redraw = true;
-        } else if (ev == BTN_C_SHORT) {
-            cursor = (cursor + 23) % 24;
-            redraw = true;
-        } else if (ev == BTN_C_LONG) {
+        if (ev == BTN_C_LONG) {
             return;
         } else if (ev == BTN_A_LONG) {
-            // Shortcut: Evaluate immediately
             if (expr.length() > 0) {
                 double val = 0;
                 String err;
@@ -232,7 +215,6 @@ void appCalcRun() {
         } else if (ev == BTN_A_SHORT) {
             halBeep(1300, 12);
             const char* key = LABELS[cursor];
-
             if (strcmp(key, "EX") == 0) {
                 return;
             } else if (strcmp(key, "C") == 0) {
@@ -255,8 +237,7 @@ void appCalcRun() {
                         halBeep(400, 80);
                     }
                 }
-        
-               } else if (strcmp(key, "+-") == 0) {
+            } else if (strcmp(key, "+-") == 0) {
                 if (justEvaluated) {
                     expr = resultStr.startsWith("-") ? resultStr.substring(1) : ("-" + resultStr);
                     justEvaluated = false;
@@ -265,8 +246,6 @@ void appCalcRun() {
                     else expr = "-" + expr;
                 }
             } else if (strcmp(key, "rt") == 0) {
-
-                    
                 if (justEvaluated) { expr = "r(" + resultStr + ")"; justEvaluated = false; }
                 else expr += "r(";
             } else {
@@ -279,6 +258,27 @@ void appCalcRun() {
                 }
             }
             redraw = true;
+        } else if (cfg.kbGridMode) {
+            // Bruce / Launcher 2D Grid: Btn B = Horizontal, Btn C = Vertical
+            int r = cursor / 6;
+            int c = cursor % 6;
+            if (ev == BTN_B_SHORT) {
+                c = (c + 1) % 6;
+                cursor = r * 6 + c;
+                redraw = true;
+            } else if (ev == BTN_B_LONG) {
+                c = (c + 5) % 6;
+                cursor = r * 6 + c;
+                redraw = true;
+            } else if (ev == BTN_C_SHORT) {
+                r = (r + 1) % 4;
+                cursor = r * 6 + c;
+                redraw = true;
+            }
+        } else {
+            if (ev == BTN_B_SHORT) { cursor = (cursor + 1) % 24; redraw = true; }
+            else if (ev == BTN_B_LONG) { cursor = (cursor + 6) % 24; redraw = true; }
+            else if (ev == BTN_C_SHORT) { cursor = (cursor + 23) % 24; redraw = true; }
         }
         halCheckIdleAndSleep();
         delay(12);
