@@ -4,10 +4,188 @@
 #include "wifi_ota.h"
 #include <WiFi.h>
 
+static void runCustomColorsMenu() {
+    int sel = 0;
+    const int COUNT = 6;
+    bool redraw = true;
+
+    while (true) {
+        if (redraw) {
+            redraw = false;
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
+            uiDrawHeader("UI Colors");
+
+            int top = (sel >= 5) ? (sel - 4) : 0;
+            for (int i = 0; i < 5 && (top + i) < COUNT; i++) {
+                int idx = top + i;
+                int y = BODY_Y + 2 + i * 11;
+                bool act = (idx == sel);
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
+                gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(4, y + 1);
+
+                uint16_t swatch = COL_BLACK;
+                bool hasSwatch = false;
+                char line[28];
+
+                switch (idx) {
+                    case 0:
+                        snprintf(line, sizeof(line), "Preset: %s",
+                            cfg.useCustomColors ? "Custom" : THEMES[cfg.themeIdx].name);
+                        swatch = uiPrimary(); hasSwatch = true;
+                        break;
+                    case 1:
+                        snprintf(line, sizeof(line), "Primary: %s", COLOR_PALETTE[cfg.colPrimaryIdx].name);
+                        swatch = COLOR_PALETTE[cfg.colPrimaryIdx].rgb565; hasSwatch = true;
+                        break;
+                    case 2:
+                        snprintf(line, sizeof(line), "Second: %s", COLOR_PALETTE[cfg.colSecondaryIdx].name);
+                        swatch = COLOR_PALETTE[cfg.colSecondaryIdx].rgb565; hasSwatch = true;
+                        break;
+                    case 3:
+                        snprintf(line, sizeof(line), "Font: %s", COLOR_PALETTE[cfg.colTextIdx].name);
+                        swatch = COLOR_PALETTE[cfg.colTextIdx].rgb565; hasSwatch = true;
+                        break;
+                    case 4:
+                        snprintf(line, sizeof(line), "Backgnd: %s", COLOR_PALETTE[cfg.colBgIdx].name);
+                        swatch = COLOR_PALETTE[cfg.colBgIdx].rgb565; hasSwatch = true;
+                        break;
+                    default:
+                        snprintf(line, sizeof(line), "< Back");
+                        break;
+                }
+                gfx->print(line);
+                if (hasSwatch) {
+                    gfx->fillRect(SCREEN_W - 18, y + 1, 12, 8, swatch);
+                    gfx->drawRect(SCREEN_W - 18, y + 1, 12, 8, act ? fg : COL_GRAY);
+                }
+            }
+            uiDrawFooter("A:Cycle B:Dn H-C:Back");
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) { sel = (sel + 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_SHORT) { sel = (sel + COUNT - 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_LONG) return;
+        else if (ev == BTN_A_SHORT) {
+            halBeep(1500, 15);
+            if (sel == 0) {
+                cfg.useCustomColors = false;
+                cfg.themeIdx = (cfg.themeIdx + 1) % THEME_COUNT;
+            } else if (sel == 1) {
+                cfg.useCustomColors = true;
+                cfg.colPrimaryIdx = (cfg.colPrimaryIdx + 1) % PALETTE_COUNT;
+            } else if (sel == 2) {
+                cfg.useCustomColors = true;
+                cfg.colSecondaryIdx = (cfg.colSecondaryIdx + 1) % PALETTE_COUNT;
+            } else if (sel == 3) {
+                cfg.useCustomColors = true;
+                cfg.colTextIdx = (cfg.colTextIdx + 1) % PALETTE_COUNT;
+                if (cfg.colTextIdx == cfg.colBgIdx) cfg.colTextIdx = (cfg.colTextIdx + 1) % PALETTE_COUNT;
+            } else if (sel == 4) {
+                cfg.useCustomColors = true;
+                cfg.colBgIdx = (cfg.colBgIdx + 1) % PALETTE_COUNT;
+                if (cfg.colBgIdx == cfg.colTextIdx) cfg.colBgIdx = (cfg.colBgIdx + 1) % PALETTE_COUNT;
+            } else {
+                return;
+            }
+            settingsSave();
+            redraw = true;
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
+
+static void runTimeUtcMenu() {
+    int sel = 0;
+    const int COUNT = 3;
+    bool redraw = true;
+    uint32_t lastTick = 0;
+
+    while (true) {
+        if (millis() - lastTick > 1000) {
+            lastTick = millis();
+            redraw = true;
+        }
+        if (redraw) {
+            redraw = false;
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
+            uiDrawHeader("Time & UTC");
+
+            struct tm t;
+            gfx->setTextSize(1);
+            gfx->setTextColor(uiPrimary(), bgMain);
+            gfx->setCursor(6, BODY_Y + 3);
+            if (rtcGetLocalTime(&t)) {
+                gfx->printf("Now: %02d:%02d:%02d  %02d/%02d/%02d",
+                    t.tm_hour, t.tm_min, t.tm_sec, t.tm_mday, t.tm_mon + 1, (t.tm_year + 1900) % 100);
+            } else {
+                gfx->print("RTC: Not synced yet");
+            }
+
+            String utcLbl = "Zone: " + rtcFormatUtcOffset(cfg.utcOffsetMin);
+            const char* items[3] = { utcLbl.c_str(), "Sync Wi-Fi Time Now", "< Back" };
+            for (int i = 0; i < COUNT; i++) {
+                int y = BODY_Y + 17 + i * 13;
+                bool act = (i == sel);
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
+                gfx->fillRoundRect(4, y, SCREEN_W - 8, 11, 2, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(8, y + 2);
+                gfx->print(items[i]);
+            }
+            uiDrawFooter("A:Set/Sync B:Dn H-C:Ex");
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) { sel = (sel + 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_SHORT) { sel = (sel + COUNT - 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_LONG) return;
+        else if (ev == BTN_A_SHORT) {
+            halBeep(1500, 18);
+            if (sel == 0) {
+                cfg.utcOffsetMin += 30;
+                if (cfg.utcOffsetMin > 840) cfg.utcOffsetMin = -720;
+                settingsSave();
+                redraw = true;
+            } else if (sel == 1) {
+                bool ok = false;
+                if (WiFi.status() == WL_CONNECTED) {
+                    uiDrawMessage("NTP Sync", "Syncing UTC time...", "Writing BM8563 RTC", uiPrimary());
+                    ok = rtcSyncNTP(5000);
+                } else if (cfg.wifiSsid.length() > 0) {
+                    uiDrawMessage("NTP Sync", "Connecting Wi-Fi...", cfg.wifiSsid.c_str(), uiPrimary());
+                    WiFi.mode(WIFI_STA);
+                    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
+                    uint32_t st = millis();
+                    while (WiFi.status() != WL_CONNECTED && (millis() - st) < 10000) delay(150);
+                    if (WiFi.status() == WL_CONNECTED) ok = rtcSyncNTP(5000);
+                } else {
+                    if (wifiScanAndPick()) ok = rtcHasValidTime();
+                }
+                uiDrawMessage("Time Sync", ok ? "RTC Time Synced!" : "Sync Failed!",
+                              ok ? rtcFormatUtcOffset(cfg.utcOffsetMin).c_str() : "Check Wi-Fi",
+                              ok ? COL_GREEN : COL_RED);
+                delay(1000);
+                redraw = true;
+            } else {
+                return;
+            }
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
+
 void appSettingsRun() {
-    static const uint8_t BRIGHT_OPTS[6] = { 15, 30, 50, 70, 85, 100 };
     static const uint16_t SLEEP_OPTS[5] = { 0, 30, 60, 180, 300 };
-    static const int ITEM_COUNT = 13;
+    static const int ITEM_COUNT = 16;
 
     int sel = 0;
     int top = 0;
@@ -16,7 +194,8 @@ void appSettingsRun() {
     while (true) {
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
             uiDrawHeader("Settings");
 
             const int VISIBLE = 5;
@@ -27,8 +206,8 @@ void appSettingsRun() {
                 int idx = top + i;
                 int y = BODY_Y + 2 + i * 11;
                 bool act = (idx == sel);
-                uint16_t bg = act ? themeAccent() : COL_BLACK;
-                uint16_t fg = act ? COL_BLACK : COL_WHITE;
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
 
                 gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                 gfx->setTextColor(fg, bg);
@@ -36,22 +215,30 @@ void appSettingsRun() {
 
                 char line[32];
                 switch (idx) {
-                    case 0: snprintf(line, sizeof(line), "Brightness: %u%%", cfg.brightness); break;
-                    case 1: snprintf(line, sizeof(line), "UI Theme: %s", THEMES[cfg.themeIdx].name); break;
-                    case 2:
+                    case 0:  snprintf(line, sizeof(line), "Brightness: %u%%", cfg.brightness); break;
+                    case 1:  snprintf(line, sizeof(line), "UI Colors >"); break;
+                    case 2:  snprintf(line, sizeof(line), "Time & UTC (%s)", rtcFormatUtcOffset(cfg.utcOffsetMin).substring(3).c_str()); break;
+                    case 3:  snprintf(line, sizeof(line), "Keys: %s", cfg.kbGridMode ? "2D (B-H C-V)" : "1D (Linear)"); break;
+                    case 4: {
+                        const char* im = (cfg.idleMode == IDLE_SCREEN_SAVER) ? "Saver" :
+                                         (cfg.idleMode == IDLE_POCKET_LOCK ? "Lock" : "Sleep");
+                        snprintf(line, sizeof(line), "Idle Mode: %s", im);
+                        break;
+                    }
+                    case 5:
                         if (cfg.sleepSec == 0) snprintf(line, sizeof(line), "Auto-Sleep: OFF");
                         else snprintf(line, sizeof(line), "Auto-Sleep: %us", cfg.sleepSec);
                         break;
-                    case 3: snprintf(line, sizeof(line), "Pocket Lock: %s", cfg.pocketLock ? "ON" : "OFF"); break;
-                    case 4: snprintf(line, sizeof(line), "Lock Screen Now"); break;
-                    case 5: snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
-                    case 6: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
-                    case 7: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
-                    case 8: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
-                    case 9: snprintf(line, sizeof(line), "Reboot Device"); break;
-                    case 10: snprintf(line, sizeof(line), "Power Off"); break;
-                    case 11: snprintf(line, sizeof(line), "Reset Settings Only"); break;
-                    case 12: snprintf(line, sizeof(line), "Format Study Files"); break;
+                    case 6:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
+                    case 7:  snprintf(line, sizeof(line), "Lock Screen Now"); break;
+                    case 8:  snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
+                    case 9:  snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
+                    case 10: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
+                    case 11: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
+                    case 12: snprintf(line, sizeof(line), "Reboot Device"); break;
+                    case 13: snprintf(line, sizeof(line), "Power Off"); break;
+                    case 14: snprintf(line, sizeof(line), "Reset Settings Only"); break;
+                    case 15: snprintf(line, sizeof(line), "Format Study Files"); break;
                 }
                 gfx->print(line);
             }
@@ -70,21 +257,26 @@ void appSettingsRun() {
         } else if (ev == BTN_A_SHORT) {
             halBeep(1500, 18);
             switch (sel) {
-                case 0: {
-                    int next = 0;
-                    for (int k = 0; k < 6; k++) {
-                        if (BRIGHT_OPTS[k] > cfg.brightness) { next = k; break; }
-                    }
-                    cfg.brightness = BRIGHT_OPTS[next];
+                case 0:
+                    cfg.brightness = (cfg.brightness >= 100) ? 10 : ((cfg.brightness / 10) * 10 + 10);
                     halSetBrightness(cfg.brightness);
                     settingsSave();
                     break;
-                }
                 case 1:
-                    cfg.themeIdx = (cfg.themeIdx + 1) % THEME_COUNT;
+                    runCustomColorsMenu();
+                    break;
+                case 2:
+                    runTimeUtcMenu();
+                    break;
+                case 3:
+                    cfg.kbGridMode = !cfg.kbGridMode;
                     settingsSave();
                     break;
-                case 2: {
+                case 4:
+                    cfg.idleMode = (cfg.idleMode + 1) % 3;
+                    settingsSave();
+                    break;
+                case 5: {
                     int next = 0;
                     for (int k = 0; k < 5; k++) {
                         if (SLEEP_OPTS[k] == cfg.sleepSec) { next = (k + 1) % 5; break; }
@@ -93,25 +285,24 @@ void appSettingsRun() {
                     settingsSave();
                     break;
                 }
-                case 3:
-                    cfg.pocketLock = !cfg.pocketLock;
-                    settingsSave();
+                case 6:
+                    halEnterScreenSaver(false);
                     break;
-                case 4:
+                case 7:
                     halEnterPocketLock();
                     break;
-                case 5:
+                case 8:
                     cfg.bootWifiAsk = !cfg.bootWifiAsk;
                     settingsSave();
                     break;
-                case 6:
+                case 9:
                     cfg.buzzerOn = !cfg.buzzerOn;
                     settingsSave();
                     break;
-                case 7:
+                case 10:
                     wifiScanAndPick();
                     break;
-                case 8:
+                case 11:
                     if (uiConfirmDialog("Forget Wi-Fi", "Clear saved Wi-Fi?")) {
                         settingsClearWifi();
                         WiFi.disconnect(true);
@@ -119,20 +310,20 @@ void appSettingsRun() {
                         delay(900);
                     }
                     break;
-                case 9:
+                case 12:
                     ESP.restart();
                     break;
-                case 10:
+                case 13:
                     halPowerOff();
                     break;
-                case 11:
-                    if (uiConfirmDialog("Reset Config", "Reset UI & Wi-Fi?")) {
+                case 14:
+                    if (uiConfirmDialog("Reset Config", "Reset UI, UTC & Wi-Fi?")) {
                         settingsResetDefaults();
                         uiDrawMessage("Settings", "Defaults restored!", "Study files safe.", COL_GREEN);
                         delay(900);
                     }
                     break;
-                case 12:
+                case 15:
                     if (uiConfirmDialog("Format LittleFS", "Erase ALL study files?")) {
                         LittleFS.format();
                         LittleFS.begin(true);
@@ -148,3 +339,4 @@ void appSettingsRun() {
         delay(12);
     }
 }
+
