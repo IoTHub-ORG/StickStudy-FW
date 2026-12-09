@@ -1,11 +1,13 @@
 #include "settings_app.h"
 #include "hal.h"
 #include "ui.h"
+#include "wifi_ota.h"
 #include <WiFi.h>
 
 void appSettingsRun() {
+    static const uint8_t BRIGHT_OPTS[6] = { 15, 30, 50, 70, 85, 100 };
     static const uint16_t SLEEP_OPTS[5] = { 0, 30, 60, 180, 300 };
-    static const int ITEM_COUNT = 12;
+    static const int ITEM_COUNT = 13;
 
     int sel = 0;
     int top = 0;
@@ -44,11 +46,12 @@ void appSettingsRun() {
                     case 4: snprintf(line, sizeof(line), "Lock Screen Now"); break;
                     case 5: snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
                     case 6: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
-                    case 7: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
-                    case 8: snprintf(line, sizeof(line), "Reboot Device"); break;
-                    case 9: snprintf(line, sizeof(line), "Power Off"); break;
-                    case 10: snprintf(line, sizeof(line), "Reset Settings Only"); break;
-                    case 11: snprintf(line, sizeof(line), "Format Study Files"); break;
+                    case 7: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
+                    case 8: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
+                    case 9: snprintf(line, sizeof(line), "Reboot Device"); break;
+                    case 10: snprintf(line, sizeof(line), "Power Off"); break;
+                    case 11: snprintf(line, sizeof(line), "Reset Settings Only"); break;
+                    case 12: snprintf(line, sizeof(line), "Format Study Files"); break;
                 }
                 gfx->print(line);
             }
@@ -67,12 +70,16 @@ void appSettingsRun() {
         } else if (ev == BTN_A_SHORT) {
             halBeep(1500, 18);
             switch (sel) {
-                case 0:
-                    cfg.brightness += 15;
-                    if (cfg.brightness > 100) cfg.brightness = 15;
+                case 0: {
+                    int next = 0;
+                    for (int k = 0; k < 6; k++) {
+                        if (BRIGHT_OPTS[k] > cfg.brightness) { next = k; break; }
+                    }
+                    cfg.brightness = BRIGHT_OPTS[next];
                     halSetBrightness(cfg.brightness);
                     settingsSave();
                     break;
+                }
                 case 1:
                     cfg.themeIdx = (cfg.themeIdx + 1) % THEME_COUNT;
                     settingsSave();
@@ -102,6 +109,9 @@ void appSettingsRun() {
                     settingsSave();
                     break;
                 case 7:
+                    wifiScanAndPick();
+                    break;
+                case 8:
                     if (uiConfirmDialog("Forget Wi-Fi", "Clear saved Wi-Fi?")) {
                         settingsClearWifi();
                         WiFi.disconnect(true);
@@ -109,20 +119,20 @@ void appSettingsRun() {
                         delay(900);
                     }
                     break;
-                case 8:
+                case 9:
                     ESP.restart();
                     break;
-                case 9:
+                case 10:
                     halPowerOff();
                     break;
-                case 10:
+                case 11:
                     if (uiConfirmDialog("Reset Config", "Reset UI & Wi-Fi?")) {
                         settingsResetDefaults();
                         uiDrawMessage("Settings", "Defaults restored!", "Study files safe.", COL_GREEN);
                         delay(900);
                     }
                     break;
-                case 11:
+                case 12:
                     if (uiConfirmDialog("Format LittleFS", "Erase ALL study files?")) {
                         LittleFS.format();
                         LittleFS.begin(true);
