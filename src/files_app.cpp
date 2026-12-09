@@ -136,15 +136,14 @@ static void openImageViewer(const FileEntry& fe) {
                 redraw = true;
             }
         } else if (ev == BTN_B_SHORT) {
-            if (panVertical) s_panY += 28;
-            else s_panX += 36;
-            redraw = true;
+            if (panVertical && s_panY < maxPanY) { s_panY += 28; redraw = true; }
+            else if (!panVertical && s_panX < maxPanX) { s_panX += 36; redraw = true; }
         } else if (ev == BTN_C_SHORT) {
             if (maxPanX == 0 && maxPanY == 0) return;
-            if (panVertical) s_panY -= 28;
-            else s_panX -= 36;
-            redraw = true;
-        }
+            if (panVertical && s_panY > 0) { s_panY -= 28; redraw = true; }
+            else if (!panVertical && s_panX > 0) { s_panX -= 36; redraw = true; }
+            }
+
         halCheckIdleAndSleep();
         delay(12);
     }
