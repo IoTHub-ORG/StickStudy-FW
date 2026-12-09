@@ -14,55 +14,169 @@ struct FileEntry {
 };
 
 // =============================================================================
-// Software-Clipped Pan & Scroll JPEG Renderer (handles 160x82 AND 320x160/480x240)
+// UTF-8 Sanitizer: converts PDF/Unicode math symbols into clean 7-bit ASCII
+// =============================================================================
+static String sanitizeText(const String& raw) {
+    String out;
+    out.reserve(raw.length());
+    size_t i = 0;
+    size_t n = raw.length();
+
+    while (i < n) {
+        uint8_t c = (uint8_t)raw[i];
+        if (c == '\r') { i++; continue; }
+        if (c == '\t') { out += "  "; i++; continue; }
+        if (c == '\n' || (c >= 32 && c <= 126)) {
+            out += (char)c;
+            i++;
+            continue;
+        }
+        // 2-byte UTF-8
+        if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            uint8_t c2 = (uint8_t)raw[i + 1];
+            uint16_t cp = ((c & 0x1F) << 6) | (c2 & 0x3F);
+            switch (cp) {
+                case 0x00A0: out += ' ';     break;
+                case 0x00B0: out += "deg";   break;
+                case 0x00B1: out += "+/-";   break;
+                case 0x00B2: out += "^2";    break;
+                case 0x00B3: out += "^3";    break;
+                case 0x00B5: out += "u";     break;
+                case 0x00D7: out += '*';     break;
+                case 0x00F7: out += '/';     break;
+                case 0x03B1: out += "alpha"; break;
+                case 0x03B2: out += "beta";  break;
+                case 0x03B3: out += "gamma"; break;
+                case 0x0394: out += "d";     break;
+                case 0x03B8: out += "theta"; break;
+                case 0x03BB: out += "lam";   break;
+                case 0x03C0: out += "pi";    break;
+                case 0x03C6: out += "phi";   break;
+                case 0x03C9: out += "w";     break;
+                case 0x03A9: out += "Ohm";   break;
+                default: break;
+            }
+            i += 2;
+            continue;
+        }
+        // 3-byte UTF-8
+        if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            uint8_t c2 = (uint8_t)raw[i + 1];
+            uint8_t c3 = (uint8_t)raw[i + 2];
+            uint32_t cp = ((c & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+            switch (cp) {
+                case 0x2013: case 0x2014: case 0x2212: out += '-'; break;
+                case 0x2018: case 0x2019: out += '\''; break;
+                case 0x201C: case 0x201D: out += '"';  break;
+                case 0x2022: out += '*';    break;
+                case 0x2026: out += "...";  break;
+                case 0x2192: out += "->";   break;
+                case 0x2190: out += "<-";   break;
+                case 0x221A: out += "sqrt"; break;
+                case 0x221E: out += "inf";  break;
+                case 0x2248: out += "~=";   break;
+                case 0x2260: out += "!=";   break;
+                case 0x2264: out += "<=";   break;
+                case 0x2265: out += ">=";   break;
+                default: break;
+            }
+            i += 3;
+            continue;
+        }
+        if ((c & 0xF8) == 0xF0 && i + 3 < n) { i += 4; continue; }
+        i++;
+    }
+    return out;
+}
+
+// =============================================================================
+// Pro Pan & Zoom JPEG Viewer (TJpgDec optical scale + 2x digital zoom + minimap)
 // =============================================================================
 static int16_t s_panX = 0;
 static int16_t s_panY = 0;
+static uint8_t s_digZoom = 1;
 
 static bool jpgPanCallback(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
-    int16_t sx = x - s_panX;
-    int16_t sy = y - s_panY;
+    if (s_digZoom == 1) {
+        int16_t sx = x - s_panX;
+        int16_t sy = y - s_panY;
 
-    // Completely outside viewport?
-    if (sx + (int16_t)w <= 0 || sx >= SCREEN_W || sy >= SCREEN_H) {
+        if (sx + (int16_t)w <= 0 || sx >= SCREEN_W || sy >= SCREEN_H) {
+            return (sy < SCREEN_H);
+        }
+        if (sy + (int16_t)h <= 0) return true;
+
+        if (sx >= 0 && sy >= 0 && sx + (int16_t)w <= SCREEN_W && sy + (int16_t)h <= SCREEN_H) {
+            gfx->draw16bitRGBBitmap(sx, sy, bitmap, w, h);
+            return true;
+        }
+
+        int16_t x0 = (sx < 0) ? -sx : 0;
+        int16_t y0 = (sy < 0) ? -sy : 0;
+        int16_t x1 = (sx + (int16_t)w > SCREEN_W) ? (SCREEN_W - sx) : (int16_t)w;
+        int16_t y1 = (sy + (int16_t)h > SCREEN_H) ? (SCREEN_H - sy) : (int16_t)h;
+        int16_t vw = x1 - x0;
+        int16_t vh = y1 - y0;
+        if (vw <= 0 || vh <= 0) return true;
+
+        static uint16_t clipBuf[256];
+        if (vw * vh <= 256) {
+            for (int16_t row = 0; row < vh; row++) {
+                memcpy(&clipBuf[row * vw], &bitmap[(y0 + row) * w + x0], vw * sizeof(uint16_t));
+            }
+            gfx->draw16bitRGBBitmap(sx + x0, sy + y0, clipBuf, vw, vh);
+        } else {
+            for (int16_t row = 0; row < vh; row++) {
+                gfx->draw16bitRGBBitmap(sx + x0, sy + y0 + row, &bitmap[(y0 + row) * w + x0], vw, 1);
+            }
+        }
+        return true;
+    }
+
+    // 2x Digital Magnification path
+    int16_t sx = x * 2 - s_panX;
+    int16_t sy = y * 2 - s_panY;
+    int16_t dw = w * 2;
+    int16_t dh = h * 2;
+
+    if (sx + dw <= 0 || sx >= SCREEN_W || sy >= SCREEN_H) {
         return (sy < SCREEN_H);
     }
-    if (sy + (int16_t)h <= 0) {
-        return true;
-    }
+    if (sy + dh <= 0) return true;
 
-    // Fast path: entire MCU block fits inside screen
-    if (sx >= 0 && sy >= 0 && sx + (int16_t)w <= SCREEN_W && sy + (int16_t)h <= SCREEN_H) {
-        gfx->draw16bitRGBBitmap(sx, sy, bitmap, w, h);
-        return true;
-    }
+    static uint16_t rowBuf[SCREEN_W];
+    for (int16_t r = 0; r < (int16_t)h; r++) {
+        int16_t outY0 = sy + r * 2;
+        if (outY0 >= SCREEN_H) break;
+        if (outY0 + 1 < 0) continue;
 
-    // Clipped path: copy visible sub-rectangle to stack buffer (MCU <= 16x16 = 256 px)
-    int16_t x0 = (sx < 0) ? -sx : 0;
-    int16_t y0 = (sy < 0) ? -sy : 0;
-    int16_t x1 = (sx + (int16_t)w > SCREEN_W) ? (SCREEN_W - sx) : (int16_t)w;
-    int16_t y1 = (sy + (int16_t)h > SCREEN_H) ? (SCREEN_H - sy) : (int16_t)h;
-    int16_t vw = x1 - x0;
-    int16_t vh = y1 - y0;
-    if (vw <= 0 || vh <= 0) return true;
+        int16_t startX = (sx < 0) ? 0 : sx;
+        int16_t endX = (sx + dw > SCREEN_W) ? SCREEN_W : (sx + dw);
+        int16_t span = endX - startX;
+        if (span <= 0) continue;
 
-    static uint16_t clipBuf[256];
-    if (vw * vh <= 256) {
-        for (int16_t row = 0; row < vh; row++) {
-            memcpy(&clipBuf[row * vw], &bitmap[(y0 + row) * w + x0], vw * sizeof(uint16_t));
+        for (int16_t px = startX; px < endX; px++) {
+            int16_t srcCol = (px - sx) >> 1;
+            rowBuf[px - startX] = bitmap[r * w + srcCol];
         }
-        gfx->draw16bitRGBBitmap(sx + x0, sy + y0, clipBuf, vw, vh);
-    } else {
-        // Fallback row-by-row for oversized blocks
-        for (int16_t row = 0; row < vh; row++) {
-            gfx->draw16bitRGBBitmap(sx + x0, sy + y0 + row, &bitmap[(y0 + row) * w + x0], vw, 1);
+        if (outY0 >= 0 && outY0 < SCREEN_H) {
+            gfx->draw16bitRGBBitmap(startX, outY0, rowBuf, span, 1);
+        }
+        if (outY0 + 1 >= 0 && outY0 + 1 < SCREEN_H) {
+            gfx->draw16bitRGBBitmap(startX, outY0 + 1, rowBuf, span, 1);
         }
     }
     return true;
 }
 
+struct ZoomStep {
+    uint8_t jpgScale;
+    uint8_t digZoom;
+    const char* label;
+};
+
 static void openImageViewer(const FileEntry& fe) {
-    TJpgDec.setSwapBytes(false); // Arduino_GFX takes native RGB565
+    TJpgDec.setSwapBytes(false);
     TJpgDec.setCallback(jpgPanCallback);
 
     uint16_t rawW = 0, rawH = 0;
@@ -72,18 +186,28 @@ static void openImageViewer(const FileEntry& fe) {
         return;
     }
 
-    uint8_t scale = 1; // 1 = 1:1 full detail, 2 = 1:2 zoomed out overview
+    // Build zoom ladder from Fit-Screen up to native HD + 2x magnify
+    std::vector<ZoomStep> levels;
+    if (rawW > 640 || rawH > 328) levels.push_back({ 8, 1, "FIT" });
+    if (rawW > 320 || rawH > 164) levels.push_back({ 4, 1, (levels.empty() ? "FIT" : "2x") });
+    if (rawW > 160 || rawH > 82)  levels.push_back({ 2, 1, (levels.empty() ? "FIT" : "MED") });
+    levels.push_back({ 1, 1, (levels.empty() ? "1x" : "MAX") });
+    levels.push_back({ 1, 2, "2x+" });
+
+    int zIdx = 0;
+    int mode = 0; // 0=ZOOM, 1=PAN-X, 2=PAN-Y
     s_panX = 0;
     s_panY = 0;
-    bool panVertical = false; // false = Pan X, true = Pan Y
     bool showHud = true;
     bool redraw = true;
 
     while (true) {
-        uint16_t effW = rawW / scale;
-        uint16_t effH = rawH / scale;
+        const auto& z = levels[zIdx];
+        uint16_t effW = (rawW / z.jpgScale) * z.digZoom;
+        uint16_t effH = (rawH / z.jpgScale) * z.digZoom;
         int16_t maxPanX = (effW > SCREEN_W) ? (effW - SCREEN_W) : 0;
         int16_t maxPanY = (effH > SCREEN_H) ? (effH - SCREEN_H) : 0;
+
         if (s_panX < 0) s_panX = 0;
         if (s_panY < 0) s_panY = 0;
         if (s_panX > maxPanX) s_panX = maxPanX;
@@ -92,13 +216,11 @@ static void openImageViewer(const FileEntry& fe) {
         if (redraw) {
             redraw = false;
             gfx->fillScreen(COL_BLACK);
-            TJpgDec.setJpgScale(scale);
+            TJpgDec.setJpgScale(z.jpgScale);
+            s_digZoom = z.digZoom;
 
-            // If smaller than screen, center it
-            int16_t drawPanX = s_panX;
-            int16_t drawPanY = s_panY;
-            if (effW < SCREEN_W) drawPanX = -((SCREEN_W - (int16_t)effW) / 2);
-            if (effH < SCREEN_H) drawPanY = -((SCREEN_H - (int16_t)effH) / 2);
+            int16_t drawPanX = (effW < SCREEN_W) ? -((SCREEN_W - (int16_t)effW) / 2) : s_panX;
+            int16_t drawPanY = (effH < SCREEN_H) ? -((SCREEN_H - (int16_t)effH) / 2) : s_panY;
             int16_t savedX = s_panX, savedY = s_panY;
             s_panX = drawPanX;
             s_panY = drawPanY;
@@ -106,56 +228,85 @@ static void openImageViewer(const FileEntry& fe) {
             s_panX = savedX;
             s_panY = savedY;
 
-            if (showHud && (maxPanX > 0 || maxPanY > 0)) {
-                gfx->fillRect(0, 0, 74, 10, COL_BLACK);
+            if (showHud) {
+                const char* mStr = (mode == 0) ? "ZOOM" : (mode == 1 ? "PAN-X" : "PAN-Y");
+                gfx->fillRect(0, 0, 88, 11, COL_BLACK);
+                gfx->drawRect(0, 0, 88, 11, themeAccentDim());
                 gfx->setTextSize(1);
                 gfx->setTextColor(themeAccent(), COL_BLACK);
-                gfx->setCursor(2, 1);
-                gfx->printf("%s 1:%u", panVertical ? "PAN-Y" : "PAN-X", scale);
+                gfx->setCursor(3, 2);
+                gfx->printf("%s %s", mStr, z.label);
+
+                // Top-right minimap showing current viewport on zoomed diagram
+                if (maxPanX > 0 || maxPanY > 0) {
+                    const int16_t mw = 28, mh = 16;
+                    const int16_t mx = SCREEN_W - mw - 2, my = 2;
+                    gfx->fillRect(mx, my, mw, mh, COL_BLACK);
+                    gfx->drawRect(mx, my, mw, mh, COL_GRAY);
+                    int16_t vw = max((int16_t)4, (int16_t)((int32_t)SCREEN_W * (mw - 2) / effW));
+                    int16_t vh = max((int16_t)3, (int16_t)((int32_t)SCREEN_H * (mh - 2) / effH));
+                    int16_t vx = mx + 1 + (int16_t)((int32_t)s_panX * (mw - 2 - vw) / max((int16_t)1, maxPanX));
+                    int16_t vy = my + 1 + (int16_t)((int32_t)s_panY * (mh - 2 - vh) / max((int16_t)1, maxPanY));
+                    gfx->drawRect(vx, vy, vw, vh, themeAccent());
+                }
+
+                gfx->fillRect(0, SCREEN_H - 9, SCREEN_W, 9, COL_BLACK);
+                gfx->setTextColor(COL_GRAY, COL_BLACK);
+                gfx->setCursor(2, SCREEN_H - 8);
+                if (mode == 0)      gfx->print("A:Mode B:Zoom+ C:Zoom-");
+                else if (mode == 1) gfx->print("A:Mode B:Right C:Left");
+                else                gfx->print("A:Mode B:Down  C:Up");
             }
         }
 
         BtnEvent ev = halPollButtons();
         if (ev == BTN_C_LONG) {
             return;
-        } else if (ev == BTN_A_SHORT) {
-            if (maxPanX > 0 || maxPanY > 0) {
-                panVertical = !panVertical;
-                showHud = true;
-            } else {
-                showHud = !showHud;
-            }
-            redraw = true;
         } else if (ev == BTN_A_LONG) {
-            // Toggle 1:1 detail vs 1:2 overview zoom for wide diagrams
-            if (rawW > SCREEN_W || rawH > SCREEN_H) {
-                scale = (scale == 1) ? 2 : 1;
-                s_panX = 0;
-                s_panY = 0;
-                halBeep(1600, 20);
-                redraw = true;
+            showHud = !showHud;
+            halBeep(1500, 15);
+            redraw = true;
+        } else if (ev == BTN_A_SHORT) {
+            mode = (maxPanX == 0 && maxPanY == 0) ? 0 : ((mode + 1) % 3);
+            showHud = true;
+            halBeep(1200, 12);
+            redraw = true;
+        } else if (ev == BTN_B_SHORT || ev == BTN_C_SHORT) {
+            bool isPlus = (ev == BTN_B_SHORT);
+            if (mode == 0) {
+                int newZ = zIdx + (isPlus ? 1 : -1);
+                if (newZ >= 0 && newZ < (int)levels.size()) {
+                    float cx = (effW > 0) ? ((s_panX + SCREEN_W / 2.0f) / (float)effW) : 0.5f;
+                    float cy = (effH > 0) ? ((s_panY + SCREEN_H / 2.0f) / (float)effH) : 0.5f;
+                    zIdx = newZ;
+                    uint16_t nextW = (rawW / levels[zIdx].jpgScale) * levels[zIdx].digZoom;
+                    uint16_t nextH = (rawH / levels[zIdx].jpgScale) * levels[zIdx].digZoom;
+                    s_panX = (int16_t)(cx * nextW - SCREEN_W / 2.0f);
+                    s_panY = (int16_t)(cy * nextH - SCREEN_H / 2.0f);
+                    halBeep(isPlus ? 1800 : 1000, 15);
+                    redraw = true;
+                }
+            } else if (mode == 1) {
+                int16_t nextX = s_panX + (isPlus ? 36 : -36);
+                if (nextX < 0) nextX = 0;
+                if (nextX > maxPanX) nextX = maxPanX;
+                if (nextX != s_panX) { s_panX = nextX; redraw = true; }
+            } else {
+                int16_t nextY = s_panY + (isPlus ? 28 : -28);
+                if (nextY < 0) nextY = 0;
+                if (nextY > maxPanY) nextY = maxPanY;
+                if (nextY != s_panY) { s_panY = nextY; redraw = true; }
             }
-        } else if (ev == BTN_B_SHORT) {
-            if (panVertical && s_panY < maxPanY) { s_panY += 28; redraw = true; }
-            else if (!panVertical && s_panX < maxPanX) { s_panX += 36; redraw = true; }
-        } else if (ev == BTN_C_SHORT) {
-            if (maxPanX == 0 && maxPanY == 0) return;
-            if (panVertical && s_panY > 0) { s_panY -= 28; redraw = true; }
-            else if (!panVertical && s_panX > 0) { s_panX -= 36; redraw = true; }
-            }
-
+        }
         halCheckIdleAndSleep();
         delay(12);
     }
 }
 
 // =============================================================================
-// Word-Wrap .TXT Reader with Per-File Page Memory (NVS)
+// Clean Word-Wrap .TXT Reader (3px line spacing + 1x/2x Font Zoom + Page Memory)
 // =============================================================================
-static const int TXT_COLS = 25;
-static const int TXT_ROWS = 7;
-
-static std::vector<size_t> buildPageIndex(const String& content) {
+static std::vector<size_t> buildPageIndex(const String& content, int cols, int rows) {
     std::vector<size_t> starts;
     starts.push_back(0);
 
@@ -164,29 +315,27 @@ static std::vector<size_t> buildPageIndex(const String& content) {
     int row = 0;
 
     while (pos < len) {
-        // Determine how many characters fit on this line using word-wrap
         size_t lineStart = pos;
         size_t lastSpace = (size_t)-1;
         int col = 0;
 
-        while (pos < len && col < TXT_COLS) {
+        while (pos < len && col < cols) {
             char c = content[pos];
-            if (c == '\r') { pos++; continue; }
             if (c == '\n') { pos++; break; }
             if (c == ' ') lastSpace = pos;
             pos++;
             col++;
         }
 
-        // If we hit line limit mid-word, wrap back to lastSpace
-        if (col == TXT_COLS && pos < len && content[pos] != '\n' && content[pos] != ' ' && lastSpace != (size_t)-1 && lastSpace > lineStart) {
+        if (col == cols && pos < len && content[pos] != '\n' && content[pos] != ' ' &&
+            lastSpace != (size_t)-1 && lastSpace > lineStart) {
             pos = lastSpace + 1;
         } else {
-            while (pos < len && content[pos] == ' ' && col == TXT_COLS) pos++;
+            while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
 
         row++;
-        if (row >= TXT_ROWS && pos < len) {
+        if (row >= rows && pos < len) {
             starts.push_back(pos);
             row = 0;
         }
@@ -194,43 +343,45 @@ static std::vector<size_t> buildPageIndex(const String& content) {
     return starts;
 }
 
-static void renderTextPage(const String& content, size_t startOffset) {
+static void renderTextPage(const String& content, size_t startOffset, uint8_t textSize, int cols, int rows) {
     gfx->fillRect(0, BODY_Y, SCREEN_W, BODY_H, COL_BLACK);
-    gfx->setTextSize(1);
+    gfx->setTextSize(textSize);
     gfx->setTextColor(COL_WHITE, COL_BLACK);
+
+    int linePitch = (textSize == 1) ? 11 : 19; // 3px gap between every line
+    int yBase = BODY_Y + 3;
 
     size_t pos = startOffset;
     size_t len = content.length();
 
-    for (int row = 0; row < TXT_ROWS && pos < len; row++) {
+    for (int row = 0; row < rows && pos < len; row++) {
         size_t lineStart = pos;
         size_t lastSpace = (size_t)-1;
         int col = 0;
 
-        while (pos < len && col < TXT_COLS) {
+        while (pos < len && col < cols) {
             char c = content[pos];
-            if (c == '\r') { pos++; continue; }
             if (c == '\n') { pos++; break; }
             if (c == ' ') lastSpace = pos;
             pos++;
             col++;
         }
 
-         size_t lineEnd = pos;
-        if (col == TXT_COLS && pos < len && content[pos] != '\n' && content[pos] != ' ' && lastSpace != (size_t)-1 && lastSpace > lineStart) {
+        size_t lineEnd = pos;
+        if (col == cols && pos < len && content[pos] != '\n' && content[pos] != ' ' &&
+            lastSpace != (size_t)-1 && lastSpace > lineStart) {
             lineEnd = lastSpace;
             pos = lastSpace + 1;
         } else {
-            while (pos < len && content[pos] == ' ' && col == TXT_COLS) pos++;
+            while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
 
         String line;
-        
         for (size_t i = lineStart; i < lineEnd; i++) {
             char c = content[i];
-            if (c != '\r' && c != '\n') line += c;
+            if (c != '\n') line += c;
         }
-        gfx->setCursor(3, BODY_Y + 2 + row * 8);
+        gfx->setCursor(4, yBase + row * linePitch);
         gfx->print(line);
     }
 }
@@ -243,21 +394,25 @@ static void openTextReader(const FileEntry& fe) {
         return;
     }
 
-    // Cap single read to 24KB to keep plenty of free heap
     size_t maxRead = f.size();
     if (maxRead > 24576) maxRead = 24576;
-    String content;
-    content.reserve(maxRead + 1);
-    while (f.available() && content.length() < maxRead) {
-        content += (char)f.read();
+    String raw;
+    raw.reserve(maxRead + 1);
+    while (f.available() && raw.length() < maxRead) {
+        raw += (char)f.read();
     }
     f.close();
 
-    auto pages = buildPageIndex(content);
+    String content = sanitizeText(raw);
+    raw = "";
+
+    uint8_t textSize = 1;
+    int cols = 25;
+    int rows = 5;
+    auto pages = buildPageIndex(content, cols, rows);
     uint16_t totalPages = pages.size();
     if (totalPages == 0) totalPages = 1;
 
-    // Restore last-read page from NVS!
     uint16_t curPage = pageMemLoad(fe.path);
     if (curPage >= totalPages) curPage = 0;
 
@@ -267,9 +422,9 @@ static void openTextReader(const FileEntry& fe) {
             redraw = false;
             gfx->fillScreen(COL_BLACK);
             uiDrawHeader(fe.name.c_str());
-            renderTextPage(content, pages[curPage]);
+            renderTextPage(content, pages[curPage], textSize, cols, rows);
             char foot[32];
-            snprintf(foot, sizeof(foot), "P%u/%u  B:Nx C:Pr H-C:Ex", curPage + 1, totalPages);
+            snprintf(foot, sizeof(foot), "P%u/%u A:%ux B:Nx C:Pr", curPage + 1, totalPages, textSize);
             uiDrawFooter(foot);
         }
 
@@ -287,9 +442,18 @@ static void openTextReader(const FileEntry& fe) {
                 redraw = true;
             }
         } else if (ev == BTN_A_SHORT) {
-            // Quick jump: toggle back to Page 1 or last page
-            curPage = (curPage == 0 && totalPages > 1) ? (totalPages - 1) : 0;
-            pageMemSave(fe.path, curPage);
+            size_t curOffset = pages[curPage];
+            textSize = (textSize == 1) ? 2 : 1;
+            cols = (textSize == 1) ? 25 : 12;
+            rows = (textSize == 1) ? 5 : 3;
+            pages = buildPageIndex(content, cols, rows);
+            totalPages = pages.size();
+            if (totalPages == 0) totalPages = 1;
+            curPage = 0;
+            for (uint16_t i = 0; i < totalPages; i++) {
+                if (pages[i] <= curOffset) curPage = i;
+                else break;
+            }
             halBeep(1500, 15);
             redraw = true;
         } else if (ev == BTN_A_LONG) {
@@ -334,7 +498,6 @@ static std::vector<FileEntry> loadAllFiles() {
     scan("/");
     scan("/formulas");
 
-    // Sort: Pinned Formula Sheets at the top, then alphabetical
     std::sort(out.begin(), out.end(), [](const FileEntry& a, const FileEntry& b) {
         if (a.isPinned != b.isPinned) return a.isPinned > b.isPinned;
         return a.name.compareTo(b.name) < 0;
@@ -366,7 +529,7 @@ static void showFileActionMenu(const FileEntry& fe) {
                 gfx->setCursor(8, y + 2);
                 gfx->print(acts[i]);
             }
-            uiDrawFooter("A:Do  B:Dn  C:Back");
+            uiDrawFooter("A:Do  B:Dn  H-C:Back");
         }
         BtnEvent ev = halPollButtons();
         if (ev == BTN_B_SHORT) { sel = (sel + 1) % 4; redraw = true; }
@@ -379,104 +542,4 @@ static void showFileActionMenu(const FileEntry& fe) {
             } else if (sel == 1) {
                 pinsToggle(fe.path);
                 halBeep(1700, 25);
-            } else if (sel == 2) {
-                if (uiConfirmDialog("Delete File", fe.name.c_str())) {
-                    LittleFS.remove(fe.path);
-                    pinsRemove(fe.path);
-                }
-            }
-            return;
-        }
-        halCheckIdleAndSleep();
-        delay(12);
-    }
-}
-
-void appFilesRun() {
-    int sel = 0;
-    int top = 0;
-    bool reload = true;
-    bool redraw = true;
-    std::vector<FileEntry> list;
-
-    while (true) {
-        if (reload) {
-            reload = false;
-            list = loadAllFiles();
-            if (sel >= (int)list.size()) sel = (list.size() > 0) ? (list.size() - 1) : 0;
-            top = 0;
-            redraw = true;
-        }
-
-        if (redraw) {
-            redraw = false;
-            gfx->fillScreen(COL_BLACK);
-            uiDrawHeader("Files & Formulas");
-
-            if (list.empty()) {
-                gfx->setTextSize(1);
-                gfx->setTextColor(COL_GRAY, COL_BLACK);
-                gfx->setCursor(10, 26);
-                gfx->print("No study files yet!");
-                gfx->setCursor(10, 40);
-                gfx->print("Open OTA to upload");
-                gfx->setCursor(10, 50);
-                gfx->print("notes, PDFs or images.");
-                uiDrawFooter("C: Back to Menu");
-            } else {
-                const int VISIBLE = 5;
-                if (sel < top) top = sel;
-                if (sel >= top + VISIBLE) top = sel - VISIBLE + 1;
-
-                for (int i = 0; i < VISIBLE && (top + i) < (int)list.size(); i++) {
-                    int idx = top + i;
-                    const auto& fe = list[idx];
-                    int y = BODY_Y + 2 + i * 11;
-                    bool act = (idx == sel);
-                    uint16_t bg = act ? themeAccent() : COL_BLACK;
-                    uint16_t fg = act ? COL_BLACK : (fe.isPinned ? COL_YELLOW : COL_WHITE);
-
-                    gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
-                    gfx->setTextColor(fg, bg);
-                    gfx->setCursor(4, y + 1);
-                    if (fe.isPinned) gfx->print("*");
-                    gfx->print(fe.isImg ? "[I]" : "[T]");
-                    String nm = fe.name;
-                    int maxLen = fe.isPinned ? 15 : 16;
-                    if ((int)nm.length() > maxLen) nm = nm.substring(0, maxLen);
-                    gfx->print(nm);
-
-                    gfx->setCursor(SCREEN_W - 28, y + 1);
-                    if (fe.size >= 1024) gfx->printf("%uK", (unsigned)(fe.size / 1024));
-                    else gfx->printf("%uB", (unsigned)fe.size);
-                }
-                uiDrawFooter("A:Open H-A:Opt H-C:Ex");
-            }
-        }
-
-        BtnEvent ev = halPollButtons();
-        if (list.empty()) {
-            if (ev == BTN_C_SHORT || ev == BTN_C_LONG || ev == BTN_A_SHORT) return;
-        } else {
-            if (ev == BTN_B_SHORT) {
-                sel = (sel + 1) % list.size();
-                redraw = true;
-            } else if (ev == BTN_C_SHORT) {
-                sel = (sel + list.size() - 1) % list.size();
-                redraw = true;
-            } else if (ev == BTN_C_LONG) {
-                return;
-            } else if (ev == BTN_A_SHORT) {
-                halBeep(1400, 15);
-                if (list[sel].isImg) openImageViewer(list[sel]);
-                else openTextReader(list[sel]);
-                reload = true;
-            } else if (ev == BTN_A_LONG) {
-                showFileActionMenu(list[sel]);
-                reload = true;
-            }
-        }
-        halCheckIdleAndSleep();
-        delay(12);
-    }
-}
+   
