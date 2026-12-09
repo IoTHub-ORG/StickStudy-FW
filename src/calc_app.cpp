@@ -7,10 +7,17 @@
 // Supports +, -, *, /, ^ (right-assoc), r (sqrt prefix), unary -, parentheses ()
 class ExprParser {
 public:
-    bool eval(const String& expr, double& outVal, String& err) {
+        bool eval(const String& expr, double& outVal, String& err) {
         s = expr;
+        int bal = 0;
+        for (size_t i = 0; i < s.length(); i++) {
+            if (s[i] == '(') bal++;
+            else if (s[i] == ')' && bal > 0) bal--;
+        }
+        while (bal-- > 0) s += ')';
         pos = 0;
         hasErr = false;
+        
         errMsg = "";
         double v = parseAddSub();
         skipSpaces();
