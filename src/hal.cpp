@@ -1,6 +1,8 @@
 #include "hal.h"
 #include <Preferences.h>
 #include <WiFi.h>
+#include <Wire.h>
+#include <sys/time.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 
@@ -14,6 +16,7 @@ uint32_t g_lastActivityMs = 0;
 
 static Preferences s_prefs;
 static bool s_dimmed = false;
+static bool s_rtcWireReady = false;
 
 struct BtnTrack {
     uint8_t pin;
@@ -54,8 +57,172 @@ static String hashPathKey(const String& path) {
     return String(buf);
 }
 
+// =============================================================================
+// Customizable UI Color Helpers (automatic legibility protection)
+// =============================================================================
+uint16_t uiContrastOn(uint16_t c) {
+    uint32_t r = ((c >> 11) & 0x1F) * 255 / 31;
+    uint32_t g = ((c >> 5) & 0x3F) * 255 / 63;
+    uint32_t b = (c & 0x1F) * 255 / 31;
+    uint32_t luma = (r * 299 + g * 587 + b * 114) / 1000;
+    return (luma > 135) ? COL_BLACK : COL_WHITE;
+}
+
+uint16_t uiPrimary() {
+    if (cfg.useCustomColors) return COLOR_PALETTE[cfg.colPrimaryIdx % PALETTE_COUNT].rgb565;
+    return THEMES[cfg.themeIdx % THEME_COUNT].accent;
+}
+
+uint16_t uiSecondary() {
+    if (cfg.useCustomColors) return COLOR_PALETTE[cfg.colSecondaryIdx % PALETTE_COUNT].rgb565;
+    return THEMES[cfg.themeIdx % THEME_COUNT].accentDim;
+}
+
+uint16_t uiBg() {
+    if (cfg.useCustomColors) return COLOR_PALETTE[cfg.colBgIdx % PALETTE_COUNT].rgb565;
+    return COL_BLACK;
+}
+
+uint16_t uiText() {
+    uint16_t bg = uiBg();
+    uint16_t txt = cfg.useCustomColors ? COLOR_PALETTE[cfg.colTextIdx % PALETTE_COUNT].rgb565 : COL_WHITE;
+    if (txt == bg) return uiContrastOn(bg);
+    return txt;
+}
+
+uint16_t uiCardBg() {
+    uint16_t bg = uiBg();
+    if (bg == COL_BLACK) return COL_CARD;
+    if (uiContrastOn(bg) == COL_BLACK) return 0xDEFB;
+    return COL_CHARCOAL;
+}
+
+// =============================================================================
+// Built-in BM8563 Hardware RTC (SDA=21, SCL=22, 0x51) + NTP Sync
+// =============================================================================
+static uint8_t bcd2dec(uint8_t b) { return (uint8_t)(((b >> 4) * 10) + (b & 0x0F)); }
+static uint8_t dec2bcd(uint8_t d) { return (uint8_t)(((d / 10) << 4) | (d % 10)); }
+
+static int64_t daysFromCivil(int y, unsigned m, unsigned d) {
+    y -= (m <= 2) ? 1 : 0;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+static time_t utcPartsToEpoch(int year, int mon, int day, int hh, int mm, int ss) {
+    int64_t days = daysFromCivil(year, (unsigned)mon, (unsigned)day);
+    return (time_t)(days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss);
+}
+
+static void initRtcBus() {
+    if (s_rtcWireReady) return;
+    Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL, 100000);
+    s_rtcWireReady = true;
+}
+
+bool rtcReadFromHardware() {
+    initRtcBus();
+    Wire.beginTransmission(BM8563_ADDR);
+    Wire.write(0x02);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom((uint8_t)BM8563_ADDR, (uint8_t)7) != 7) return false;
+
+    uint8_t rSec  = Wire.read();
+    uint8_t rMin  = Wire.read();
+    uint8_t rHour = Wire.read();
+    uint8_t rDay  = Wire.read();
+    uint8_t rWday = Wire.read();
+    uint8_t rMon  = Wire.read();
+    uint8_t rYear = Wire.read();
+    (void)rWday;
+
+    if (rSec & 0x80) return false; // VL flag set (clock uninitialized)
+
+    int sec  = bcd2dec(rSec & 0x7F);
+    int min  = bcd2dec(rMin & 0x7F);
+    int hour = bcd2dec(rHour & 0x3F);
+    int day  = bcd2dec(rDay & 0x3F);
+    int mon  = bcd2dec(rMon & 0x1F);
+    int year = 2000 + bcd2dec(rYear);
+
+    if (year < 2024 || year > 2099 || mon < 1 || mon > 12 || day < 1 || day > 31) {
+        return false;
+    }
+
+    time_t epoch = utcPartsToEpoch(year, mon, day, hour, min, sec);
+    struct timeval tv;
+    tv.tv_sec = epoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    return true;
+}
+
+bool rtcWriteFromSystem() {
+    time_t nowUtc = time(nullptr);
+    if (nowUtc < 1700000000L) return false;
+    struct tm t;
+    gmtime_r(&nowUtc, &t);
+
+    initRtcBus();
+    Wire.beginTransmission(BM8563_ADDR);
+    Wire.write(0x00);
+    Wire.write(0x00);
+    Wire.write(0x00);
+    if (Wire.endTransmission() != 0) return false;
+
+    Wire.beginTransmission(BM8563_ADDR);
+    Wire.write(0x02);
+    Wire.write(dec2bcd((uint8_t)t.tm_sec) & 0x7F);
+    Wire.write(dec2bcd((uint8_t)t.tm_min));
+    Wire.write(dec2bcd((uint8_t)t.tm_hour));
+    Wire.write(dec2bcd((uint8_t)t.tm_mday));
+    Wire.write((uint8_t)(t.tm_wday & 0x07));
+    Wire.write(dec2bcd((uint8_t)(t.tm_mon + 1)));
+    Wire.write(dec2bcd((uint8_t)((t.tm_year + 1900) % 100)));
+    return (Wire.endTransmission() == 0);
+}
+
+bool rtcSyncNTP(uint32_t timeoutMs) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+    uint32_t start = millis();
+    while ((millis() - start) < timeoutMs) {
+        if (time(nullptr) > 1700000000L) {
+            rtcWriteFromSystem();
+            return true;
+        }
+        delay(100);
+    }
+    return false;
+}
+
+bool rtcHasValidTime() {
+    return (time(nullptr) > 1700000000L);
+}
+
+bool rtcGetLocalTime(struct tm* outTm) {
+    time_t nowUtc = time(nullptr);
+    if (nowUtc < 1700000000L) return false;
+    time_t localEpoch = nowUtc + (time_t)cfg.utcOffsetMin * 60L;
+    gmtime_r(&localEpoch, outTm);
+    return true;
+}
+
+String rtcFormatUtcOffset(int16_t mins) {
+    char sign = (mins >= 0) ? '+' : '-';
+    int absM = abs(mins);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "UTC%c%02d:%02d", sign, absM / 60, absM % 60);
+    return String(buf);
+}
+
+// =============================================================================
+// Hardware Init, 10-Level Brightness, Buzzer, Battery, Buttons
+// =============================================================================
 void halInit() {
-    // Release any deep-sleep hold on GPIO 4, then latch battery power HIGH
     gpio_hold_dis((gpio_num_t)PIN_HOLD);
     gpio_deep_sleep_hold_dis();
     pinMode(PIN_HOLD, OUTPUT);
@@ -68,17 +235,16 @@ void halInit() {
     analogReadResolution(12);
     analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
 
-    // M5StickC Plus2 backlight driver expects 256 Hz PWM (Timer 0, Ch 0)
     ledcSetup(LEDC_CH_BL, 256, 8);
     ledcAttachPin(TFT_BL, LEDC_CH_BL);
     ledcWrite(LEDC_CH_BL, 0);
 
-    // Buzzer on separate Timer 1 (Ch 2)
     ledcSetup(LEDC_CH_BUZ, 2000, 8);
     ledcAttachPin(PIN_BUZZER, LEDC_CH_BUZ);
     ledcWrite(LEDC_CH_BUZ, 0);
 
     settingsLoad();
+    rtcReadFromHardware();
 
     g_fsReady = LittleFS.begin(true);
     if (g_fsReady && !LittleFS.exists("/formulas")) {
@@ -93,7 +259,7 @@ void halInit() {
         true /* BGR=1 */
     );
     gfx->begin(27000000);
-    gfx->fillScreen(COL_BLACK);
+    gfx->fillScreen(uiBg());
     gfx->setTextWrap(false);
 
     halSetBrightness(cfg.brightness);
@@ -107,8 +273,7 @@ void halSetBrightness(uint8_t pct) {
         return;
     }
     if (pct > 100) pct = 100;
-    // Map 1..100% into 56..255 so the Plus2 boost IC never drops out at low brightness
-    uint8_t duty = (uint8_t)(56 + ((uint16_t)pct * 199) / 100);
+    uint8_t duty = (uint8_t)(54 + ((uint16_t)pct * 201) / 100);
     ledcWrite(LEDC_CH_BL, duty);
 }
 
@@ -124,8 +289,7 @@ float halGetBatteryVoltage() {
     for (int i = 0; i < 8; i++) {
         sum += analogReadMilliVolts(PIN_BAT_ADC);
     }
-    float mv = (float)sum / 8.0f;
-    return (mv * 2.0f) / 1000.0f;
+    return (((float)sum / 8.0f) * 2.0f) / 1000.0f;
 }
 
 uint8_t halGetBatteryPercent() {
@@ -176,45 +340,238 @@ BtnEvent halPollButtons() {
     return BTN_NONE;
 }
 
+// =============================================================================
+// Pocket Lock Screen (live RTC time + date + Hold Btn A unlock)
+// =============================================================================
 void halEnterPocketLock() {
     g_locked = true;
     halSetBrightness(15);
-    gfx->fillScreen(COL_BLACK);
-    gfx->drawRoundRect(16, 18, 128, 46, 5, themeAccentDim());
-    gfx->setTextSize(1);
-    gfx->setTextColor(themeAccent(), COL_BLACK);
-    gfx->setCursor(47, 27);
-    gfx->print("POCKET LOCK");
-    gfx->setTextColor(COL_GRAY, COL_BLACK);
-    gfx->setCursor(26, 43);
-    gfx->print("Hold Btn A to wake");
 
+    static const char* WDAYS[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char* MONS[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+
+    auto drawLockFace = [&]() {
+        gfx->fillScreen(COL_BLACK);
+        gfx->drawRoundRect(8, 4, SCREEN_W - 16, SCREEN_H - 8, 5, uiSecondary());
+
+        struct tm t;
+        if (rtcGetLocalTime(&t)) {
+            char tb[10];
+            snprintf(tb, sizeof(tb), "%02d:%02d", t.tm_hour, t.tm_min);
+            gfx->setTextSize(3);
+            gfx->setTextColor(uiPrimary(), COL_BLACK);
+            gfx->setCursor(35, 11);
+            gfx->print(tb);
+
+            char db[24];
+            snprintf(db, sizeof(db), "%s %02d %s  %u%%",
+                WDAYS[t.tm_wday % 7], t.tm_mday, MONS[t.tm_mon % 12], halGetBatteryPercent());
+            gfx->setTextSize(1);
+            gfx->setTextColor(COL_GRAY, COL_BLACK);
+            int dx = (SCREEN_W - (int)strlen(db) * 6) / 2;
+            gfx->setCursor(dx, 41);
+            gfx->print(db);
+        } else {
+            gfx->setTextSize(2);
+            gfx->setTextColor(uiPrimary(), COL_BLACK);
+            gfx->setCursor(32, 16);
+            gfx->print("LOCKED");
+            gfx->setTextSize(1);
+            gfx->setTextColor(COL_GRAY, COL_BLACK);
+            gfx->setCursor(34, 40);
+            gfx->printf("Bat:%u%%  No Time", halGetBatteryPercent());
+        }
+
+        gfx->setTextSize(1);
+        gfx->setTextColor(COL_WHITE, COL_BLACK);
+        gfx->setCursor(26, 55);
+        gfx->print("Hold Btn A to wake");
+    };
+
+    drawLockFace();
     uint32_t lockStart = millis();
+    uint32_t lastMinDraw = millis();
     uint32_t holdStart = 0;
+
     while (g_locked) {
+        if (millis() - lastMinDraw > 15000 && holdStart == 0) {
+            lastMinDraw = millis();
+            drawLockFace();
+        }
         if (digitalRead(PIN_BTN_A) == LOW) {
             if (holdStart == 0) holdStart = millis();
             uint32_t held = millis() - holdStart;
-            int barW = (int)((held * 100) / 850);
+            int barW = (int)((held * 100) / 800);
             if (barW > 100) barW = 100;
-            gfx->fillRect(30, 56, barW, 3, themeAccent());
-            if (held >= 850) {
+            gfx->fillRect(30, 67, barW, 3, uiPrimary());
+            if (held >= 800) {
                 g_locked = false;
-                halBeep(1800, 30);
+                halBeep(1800, 25);
                 while (digitalRead(PIN_BTN_A) == LOW) delay(10);
                 break;
             }
         } else {
             if (holdStart != 0) {
                 holdStart = 0;
-                gfx->fillRect(30, 56, 100, 3, COL_BLACK);
+                gfx->fillRect(30, 67, 100, 3, COL_BLACK);
             }
-            if (cfg.sleepSec > 0 && !g_sleepInhibit && (millis() - lockStart) > 20000) {
+            if (cfg.sleepSec > 0 && !g_sleepInhibit && (millis() - lockStart) > 25000) {
                 halEnterDeepSleep();
             }
         }
         delay(20);
     }
+    halSetBrightness(cfg.brightness);
+    flushButtons();
+    halResetIdleTimer();
+}
+
+// =============================================================================
+// Low-Power Cute Animated Screen Saver & Clock (80 MHz CPU, auto deep-sleep)
+// =============================================================================
+void halEnterScreenSaver(bool autoSleepAfter) {
+    static const char* WDAYS[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char* MONS[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+
+    setCpuFrequencyMhz(80);
+    halSetBrightness(autoSleepAfter ? 20 : min((uint8_t)50, cfg.brightness));
+    gfx->fillScreen(COL_BLACK);
+
+    uint32_t startMs = millis();
+    uint32_t lastAnimMs = 0;
+    uint16_t frame = 0;
+    uint8_t animStyle = 0; // 0 = Happy Blinking Mochi, 1 = Sleepy zZz Mochi
+    int prevSec = -1;
+    int prevMin = -1;
+
+    static const int16_t STAR_X[6] = { 12, 146, 26, 134, 8, 152 };
+    static const int16_t STAR_Y[6] = { 10, 14, 68, 66, 44, 42 };
+
+    auto drawCuteFace = [&](uint16_t f, uint8_t style) {
+        gfx->fillRect(8, 14, 48, 52, COL_BLACK);
+        int16_t cx = 31;
+        int16_t cy = 40 + ((f % 4 < 2) ? 0 : 1);
+        uint16_t acc = uiPrimary();
+
+        gfx->drawRoundRect(cx - 19, cy - 16, 38, 30, 8, acc);
+
+        if (style == 0) {
+            bool blink = ((f % 14) == 0);
+            if (blink) {
+                gfx->drawFastHLine(cx - 11, cy - 4, 6, COL_WHITE);
+                gfx->drawFastHLine(cx + 5, cy - 4, 6, COL_WHITE);
+            } else {
+                gfx->fillCircle(cx - 8, cy - 5, 3, COL_WHITE);
+                gfx->fillCircle(cx + 8, cy - 5, 3, COL_WHITE);
+                gfx->drawPixel(cx - 9, cy - 6, COL_BLACK);
+                gfx->drawPixel(cx + 7, cy - 6, COL_BLACK);
+            }
+            gfx->fillRect(cx - 14, cy + 1, 3, 2, COL_PINK);
+            gfx->fillRect(cx + 11, cy + 1, 3, 2, COL_PINK);
+            gfx->drawPixel(cx - 3, cy + 3, COL_WHITE);
+            gfx->drawPixel(cx - 2, cy + 4, COL_WHITE);
+            gfx->drawPixel(cx - 1, cy + 4, COL_WHITE);
+            gfx->drawPixel(cx,     cy + 3, COL_WHITE);
+            gfx->drawPixel(cx + 1, cy + 4, COL_WHITE);
+            gfx->drawPixel(cx + 2, cy + 4, COL_WHITE);
+            gfx->drawPixel(cx + 3, cy + 3, COL_WHITE);
+        } else {
+            gfx->drawFastHLine(cx - 11, cy - 4, 6, COL_WHITE);
+            gfx->drawFastHLine(cx + 5, cy - 4, 6, COL_WHITE);
+            gfx->drawPixel(cx - 12, cy - 5, COL_WHITE);
+            gfx->drawPixel(cx - 5,  cy - 5, COL_WHITE);
+            gfx->drawPixel(cx + 4,  cy - 5, COL_WHITE);
+            gfx->drawPixel(cx + 11, cy - 5, COL_WHITE);
+            gfx->drawCircle(cx, cy + 4, 2, COL_WHITE);
+
+            int zPhase = f % 3;
+            gfx->setTextSize(1);
+            gfx->setTextColor(uiSecondary(), COL_BLACK);
+            gfx->setCursor(cx + 10, cy - 22 - zPhase);
+            gfx->print(zPhase == 0 ? "z" : (zPhase == 1 ? "zZ" : "zZz"));
+        }
+
+        for (int s = 0; s < 6; s++) {
+            bool lit = (((f + s * 3) % 8) < 4);
+            gfx->drawPixel(STAR_X[s], STAR_Y[s], lit ? acc : COL_BLACK);
+        }
+    };
+
+    auto drawClockBlock = [&](bool forceAll) {
+        struct tm t;
+        bool valid = rtcGetLocalTime(&t);
+        if (valid) {
+            if (forceAll || t.tm_min != prevMin) {
+                prevMin = t.tm_min;
+                gfx->fillRect(60, 14, 96, 26, COL_BLACK);
+                char hm[8];
+                snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+                gfx->setTextSize(3);
+                gfx->setTextColor(COL_WHITE, COL_BLACK);
+                gfx->setCursor(62, 16);
+                gfx->print(hm);
+
+                gfx->fillRect(60, 44, 96, 10, COL_BLACK);
+                gfx->setTextSize(1);
+                gfx->setTextColor(uiPrimary(), COL_BLACK);
+                gfx->setCursor(64, 45);
+                gfx->printf("%s %02d %s", WDAYS[t.tm_wday % 7], t.tm_mday, MONS[t.tm_mon % 12]);
+            }
+            if (forceAll || t.tm_sec != prevSec) {
+                prevSec = t.tm_sec;
+                gfx->setTextSize(1);
+                gfx->setTextColor(COL_GRAY, COL_BLACK);
+                gfx->setCursor(64, 58);
+                gfx->printf(":%02d  Bat:%u%%  ", t.tm_sec, halGetBatteryPercent());
+            }
+        } else if (forceAll) {
+            gfx->setTextSize(2);
+            gfx->setTextColor(COL_WHITE, COL_BLACK);
+            gfx->setCursor(62, 22);
+            gfx->print("--:--");
+            gfx->setTextSize(1);
+            gfx->setTextColor(COL_GRAY, COL_BLACK);
+            gfx->setCursor(62, 44);
+            gfx->print("Sync Wi-Fi Time");
+            gfx->setCursor(62, 58);
+            gfx->printf("Bat:%u%%", halGetBatteryPercent());
+        }
+    };
+
+    drawCuteFace(0, animStyle);
+    drawClockBlock(true);
+    gfx->setTextSize(1);
+    gfx->setTextColor(COL_DARKGRAY, COL_BLACK);
+    gfx->setCursor(20, 72);
+    gfx->print("B:Face  A/C:Wake");
+
+    flushButtons();
+    while (true) {
+        uint32_t now = millis();
+        if (now - lastAnimMs >= 400) {
+            lastAnimMs = now;
+            frame++;
+            drawCuteFace(frame, animStyle);
+            drawClockBlock(false);
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) {
+            animStyle = (animStyle + 1) % 2;
+            drawCuteFace(frame, animStyle);
+            startMs = now;
+        } else if (ev == BTN_A_SHORT || ev == BTN_A_LONG || ev == BTN_C_SHORT || ev == BTN_C_LONG) {
+            break;
+        }
+
+        if (autoSleepAfter && cfg.sleepSec > 0 && !g_sleepInhibit && (now - startMs) > 45000) {
+            setCpuFrequencyMhz(240);
+            halEnterDeepSleep();
+        }
+        delay(25);
+    }
+
+    setCpuFrequencyMhz(240);
     halSetBrightness(cfg.brightness);
     flushButtons();
     halResetIdleTimer();
@@ -226,7 +583,6 @@ void halEnterDeepSleep() {
     gfx->fillScreen(COL_BLACK);
     halSetBrightness(0);
     delay(150);
-    // Keep GPIO 4 power latch HIGH in deep sleep so Btn A wakes on battery
     gpio_hold_en((gpio_num_t)PIN_HOLD);
     gpio_deep_sleep_hold_en();
     esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BTN_A, 0);
@@ -247,153 +603,4 @@ void halPowerOff() {
 }
 
 void halCheckIdleAndSleep() {
-    if (cfg.sleepSec == 0 || g_sleepInhibit) return;
-    uint32_t idleMs = millis() - g_lastActivityMs;
-    uint32_t sleepMs = (uint32_t)cfg.sleepSec * 1000UL;
-
-    if (!s_dimmed && idleMs >= (sleepMs * 3) / 4) {
-        s_dimmed = true;
-        halSetBrightness(15);
-    }
-    if (idleMs >= sleepMs) {
-        if (cfg.pocketLock) {
-            halEnterPocketLock();
-        } else {
-            halEnterDeepSleep();
-        }
-    }
-}
-
-void settingsLoad() {
-    s_prefs.begin("stickstudy", true);
-    cfg.wifiSsid    = s_prefs.getString("ssid", "");
-    cfg.wifiPass    = s_prefs.getString("pass", "");
-    cfg.brightness  = s_prefs.getUChar("bright", 85);
-    cfg.themeIdx    = s_prefs.getUChar("theme", 0);
-    cfg.sleepSec    = s_prefs.getUShort("sleepSec", 180);
-    cfg.pocketLock  = s_prefs.getBool("lockEn", true);
-    cfg.bootWifiAsk = s_prefs.getBool("bootWifi", true);
-    cfg.buzzerOn    = s_prefs.getBool("buzzer", true);
-    cfg.pomFocusMin = s_prefs.getUChar("pomFocus", 25);
-    cfg.pomBreakMin = s_prefs.getUChar("pomBreak", 5);
-    s_prefs.end();
-    if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
-    if (cfg.brightness < 15) cfg.brightness = 85;
-}
-
-void settingsSave() {
-    s_prefs.begin("stickstudy", false);
-    s_prefs.putUChar("bright", cfg.brightness);
-    s_prefs.putUChar("theme", cfg.themeIdx);
-    s_prefs.putUShort("sleepSec", cfg.sleepSec);
-    s_prefs.putBool("lockEn", cfg.pocketLock);
-    s_prefs.putBool("bootWifi", cfg.bootWifiAsk);
-    s_prefs.putBool("buzzer", cfg.buzzerOn);
-    s_prefs.putUChar("pomFocus", cfg.pomFocusMin);
-    s_prefs.putUChar("pomBreak", cfg.pomBreakMin);
-    s_prefs.end();
-}
-
-void settingsSaveWifi(const String& ssid, const String& pass) {
-    cfg.wifiSsid = ssid;
-    cfg.wifiPass = pass;
-    s_prefs.begin("stickstudy", false);
-    s_prefs.putString("ssid", ssid);
-    s_prefs.putString("pass", pass);
-    s_prefs.end();
-}
-
-void settingsClearWifi() {
-    settingsSaveWifi("", "");
-}
-
-void settingsResetDefaults() {
-    s_prefs.begin("stickstudy", false);
-    s_prefs.clear();
-    s_prefs.end();
-    settingsLoad();
-    halSetBrightness(cfg.brightness);
-}
-
-uint16_t pageMemLoad(const String& path) {
-    Preferences p;
-    p.begin("pages", true);
-    uint16_t pg = p.getUShort(hashPathKey(path).c_str(), 0);
-    p.end();
-    return pg;
-}
-
-void pageMemSave(const String& path, uint16_t page) {
-    Preferences p;
-    p.begin("pages", false);
-    p.putUShort(hashPathKey(path).c_str(), page);
-    p.end();
-}
-
-std::vector<String> pinsLoadAll() {
-    std::vector<String> list;
-    Preferences p;
-    p.begin("pins", true);
-    String raw = p.getString("list", "");
-    p.end();
-    int start = 0;
-    while (start < (int)raw.length()) {
-        int sep = raw.indexOf('\n', start);
-        if (sep < 0) sep = raw.length();
-        String item = raw.substring(start, sep);
-        item.trim();
-        if (item.length() > 0 && LittleFS.exists(item)) {
-            list.push_back(item);
-        }
-        start = sep + 1;
-    }
-    return list;
-}
-
-static void pinsSaveAll(const std::vector<String>& list) {
-    String raw;
-    for (size_t i = 0; i < list.size(); i++) {
-        if (i > 0) raw += "\n";
-        raw += list[i];
-    }
-    Preferences p;
-    p.begin("pins", false);
-    p.putString("list", raw);
-    p.end();
-}
-
-bool pinsIsPinned(const String& path) {
-    auto list = pinsLoadAll();
-    for (const auto& s : list) {
-        if (s == path) return true;
-    }
-    return false;
-}
-
-bool pinsToggle(const String& path) {
-    auto list = pinsLoadAll();
-    for (size_t i = 0; i < list.size(); i++) {
-        if (list[i] == path) {
-            list.erase(list.begin() + i);
-            pinsSaveAll(list);
-            return false;
-        }
-    }
-    if (list.size() < 12) {
-        list.push_back(path);
-        pinsSaveAll(list);
-        return true;
-    }
-    return false;
-}
-
-void pinsRemove(const String& path) {
-    auto list = pinsLoadAll();
-    for (size_t i = 0; i < list.size(); i++) {
-        if (list[i] == path) {
-            list.erase(list.begin() + i);
-            pinsSaveAll(list);
-            return;
-        }
-    }
-}
+    if (cfg.sleepSec == 0 
