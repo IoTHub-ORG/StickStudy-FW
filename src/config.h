@@ -25,10 +25,10 @@
 #define COL_BLUE      0x3B9F
 
 // LEDC PWM channels (ESP32 Arduino Core 2.x)
+// Ch 0 = Timer 0 (Backlight); Ch 2 = Timer 1 (Buzzer) so beeps never kill backlight
 #define LEDC_CH_BL    0
-#define LEDC_CH_BUZ   1
+#define LEDC_CH_BUZ   2
 
-// Button events
 enum BtnEvent : uint8_t {
     BTN_NONE = 0,
     BTN_A_SHORT,
@@ -39,7 +39,6 @@ enum BtnEvent : uint8_t {
     BTN_C_LONG
 };
 
-// App identifiers
 enum AppId : uint8_t {
     APP_MENU = 0,
     APP_OTA,
@@ -68,12 +67,12 @@ static const uint8_t THEME_COUNT = sizeof(THEMES) / sizeof(THEMES[0]);
 struct DeviceSettings {
     String wifiSsid;
     String wifiPass;
-    uint8_t brightness;    // 10..100
+    uint8_t brightness;    // 15..100
     uint8_t themeIdx;      // 0..THEME_COUNT-1
     uint16_t sleepSec;     // 0=Off, 30, 60, 180, 300
-    bool pocketLock;       // Auto-lock on idle or manual
-    bool bootWifiAsk;      // Prompt to reconnect saved Wi-Fi on boot
-    bool buzzerOn;         // Buzzer alerts enabled
+    bool pocketLock;
+    bool bootWifiAsk;
+    bool buzzerOn;
     uint8_t pomFocusMin;   // 10, 15, 25, 45
     uint8_t pomBreakMin;   // 3, 5, 10
 };
