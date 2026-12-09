@@ -84,10 +84,12 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
     <div>
       <label>Size Mode</label>
       <select id="imgMode" onchange="previewImg()">
-        <option value="160x82">Fit Screen (160x82)</option>
-        <option value="320x160">Wide Diagram (320x160 Pan)</option>
-        <option value="480x240">HD Diagram (480x240 Pan)</option>
+        <option value="640x328" selected>HD Diagram (640x328 - Best Zoom)</option>
+        <option value="960x492">Ultra-HD Sheet (960x492 - Deep Zoom)</option>
+        <option value="320x164">Medium (320x164 - 2x Zoom)</option>
+        <option value="160x82">Fit Screen Only (160x82)</option>
       </select>
+
     </div>
     <div>
       <label>JPEG Quality</label>
