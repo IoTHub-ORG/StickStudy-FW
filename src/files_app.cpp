@@ -216,13 +216,16 @@ static void renderTextPage(const String& content, size_t startOffset) {
             col++;
         }
 
-        size_t lineEnd = pos;
+         size_t lineEnd = pos;
         if (col == TXT_COLS && pos < len && content[pos] != '\n' && content[pos] != ' ' && lastSpace != (size_t)-1 && lastSpace > lineStart) {
             lineEnd = lastSpace;
             pos = lastSpace + 1;
+        } else {
+            while (pos < len && content[pos] == ' ' && col == TXT_COLS) pos++;
         }
 
         String line;
+        
         for (size_t i = lineStart; i < lineEnd; i++) {
             char c = content[i];
             if (c != '\r' && c != '\n') line += c;
