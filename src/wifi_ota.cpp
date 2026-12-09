@@ -314,13 +314,16 @@ async function importDocument(){
         fullText += '--- Page ' + p + ' ---\n';
         fullText += content.items.map(it => it.str).join(' ') + '\n\n';
       }
+
       const fname = cleanName(base, '.txt');
       await uploadBlob(fname, new Blob([fullText], {type:'text/plain'}), false);
       toast('Extracted ' + maxP + ' pages -> ' + fname);
     } else {
-      const tw = (mode === 'img320') ? 320 : 160;
-      const th = (mode === 'img320') ? 160 : 82;
+      const tw = (mode === 'img320') ? 640 : 320;
+      const th = (mode === 'img320') ? 328 : 164;
       const cv = document.createElement('canvas');
+
+
       cv.width = tw; cv.height = th;
       const ctx = cv.getContext('2d');
       for(let p=1; p<=maxP; p++){
