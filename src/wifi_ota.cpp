@@ -361,6 +361,9 @@ static String jsonEscape(const String& s) {
 }
 
 static void setupWebRoutes() {
+    if (s_routesReady) return;
+    s_routesReady = true;
+
     s_server.on("/", HTTP_GET, []() {
         s_server.send_P(200, "text/html", WEBUI_HTML);
     });
@@ -426,6 +429,10 @@ static void setupWebRoutes() {
 
     s_server.on("/upload", HTTP_POST,
         []() {
+            if (s_uploadErr) {
+                s_server.send(507, "text/plain", "Storage Full");
+                return;
+            }
             if (s_server.hasArg("pin") && s_server.arg("pin") == "1" && s_uploadPath.length() > 0) {
                 if (!pinsIsPinned(s_uploadPath)) pinsToggle(s_uploadPath);
             }
@@ -434,25 +441,37 @@ static void setupWebRoutes() {
         []() {
             HTTPUpload& up = s_server.upload();
             if (up.status == UPLOAD_FILE_START) {
+                s_uploadErr = false;
                 String fname = s_server.hasArg("name") ? s_server.arg("name") : up.filename;
+                fname.trim();
                 fname.replace("/", "_");
                 fname.replace("\\", "_");
                 if (fname.length() == 0) fname = "upload.txt";
                 s_uploadPath = "/" + fname;
                 if (LittleFS.exists(s_uploadPath)) LittleFS.remove(s_uploadPath);
                 s_uploadFile = LittleFS.open(s_uploadPath, "w");
+                if (!s_uploadFile) s_uploadErr = true;
             } else if (up.status == UPLOAD_FILE_WRITE) {
-                if (s_uploadFile) s_uploadFile.write(up.buf, up.currentSize);
+                if (s_uploadFile && !s_uploadErr) {
+                    if (s_uploadFile.write(up.buf, up.currentSize) != up.currentSize) {
+                        s_uploadErr = true;
+                    }
+                }
             } else if (up.status == UPLOAD_FILE_END) {
                 if (s_uploadFile) s_uploadFile.close();
+                if (s_uploadErr && LittleFS.exists(s_uploadPath)) LittleFS.remove(s_uploadPath);
             }
         }
     );
 
-    // Captive portal catch-all for AP mode
+    // Captive portal redirect ONLY in AP mode (avoids 0.0.0.0 redirect in STA mode)
     s_server.onNotFound([]() {
-        s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
-        s_server.send(302, "text/plain", "");
+        if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+            s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+            s_server.send(302, "text/plain", "");
+        } else {
+            s_server.send(404, "text/plain", "Not Found");
+        }
     });
 }
 
@@ -479,14 +498,15 @@ static bool connectToWifi(const String& ssid, const String& pass) {
     return (WiFi.status() == WL_CONNECTED);
 }
 
-static bool scanAndPickWifi() {
+bool wifiScanAndPick() {
     uiDrawMessage("Wi-Fi Scan", "Scanning networks...", "Please wait", themeAccent());
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
     delay(100);
     int n = WiFi.scanNetworks();
     if (n <= 0) {
-        uiDrawMessage("Wi-Fi Scan", "No networks found", "Press any key", COL_RED);
+        WiFi.scanDelete();
+        uiDrawMessage("Wi-Fi Scan", "No networks found", "Check router", COL_RED);
         delay(1200);
         return false;
     }
@@ -515,7 +535,7 @@ static bool scanAndPickWifi() {
                 gfx->setCursor(SCREEN_W - 26, y + 1);
                 gfx->printf("%d", WiFi.RSSI(idx));
             }
-            uiDrawFooter("A:Pick  B:Dn  C:Back");
+            uiDrawFooter("A:Pick  B:Dn  H-C:Back");
         }
         BtnEvent ev = halPollButtons();
         if (ev == BTN_B_SHORT) {
@@ -529,6 +549,7 @@ static bool scanAndPickWifi() {
             if (sel >= top + 5) top = sel - 4;
             redraw = true;
         } else if (ev == BTN_C_LONG) {
+            WiFi.scanDelete();
             return false;
         } else if (ev == BTN_A_SHORT) {
             String pickedSsid = WiFi.SSID(sel);
@@ -541,6 +562,7 @@ static bool scanAndPickWifi() {
             }
             if (connectToWifi(pickedSsid, pass)) {
                 settingsSaveWifi(pickedSsid, pass);
+                WiFi.scanDelete();
                 halBeep(2000, 40);
                 return true;
             } else {
@@ -554,7 +576,7 @@ static bool scanAndPickWifi() {
 }
 
 static void runWebPortal(bool apMode) {
-    g_sleepInhibit = true; // Keep awake during OTA transfers
+    g_sleepInhibit = true;
     if (apMode) {
         WiFi.mode(WIFI_AP);
         WiFi.softAP("StickStudy-AP", "12345678");
@@ -614,7 +636,7 @@ static void runWebPortal(bool apMode) {
         }
 
         BtnEvent ev = halPollButtons();
-        if (ev == BTN_C_LONG || ev == BTN_C_SHORT) {
+        if (ev == BTN_C_LONG) {
             break;
         }
         delay(5);
@@ -667,7 +689,7 @@ void wifiBootPrompt() {
         } else if (ev == BTN_B_SHORT) {
             return;
         } else if (ev == BTN_C_SHORT) {
-            scanAndPickWifi();
+            wifiScanAndPick();
             return;
         }
         delay(15);
@@ -675,39 +697,44 @@ void wifiBootPrompt() {
 }
 
 void appOtaRun() {
-    const char* items[4] = {
-        "Connect My Wi-Fi",
-        "Start AP Mode",
-        "Change Wi-Fi / Pass",
-        "Back to Menu"
-    };
     int sel = 0;
     bool redraw = true;
 
     while (true) {
+        bool connected = (WiFi.status() == WL_CONNECTED);
+        const char* items[5] = {
+            connected ? "Open Wi-Fi WebUI" : "Connect My Wi-Fi",
+            "Start AP Mode",
+            "Change Wi-Fi / Pass",
+            connected ? "Disconnect Wi-Fi" : "Back to Menu",
+            "Back to Menu"
+        };
+        int count = connected ? 5 : 4;
+        if (sel >= count) sel = 0;
+
         if (redraw) {
             redraw = false;
             gfx->fillScreen(COL_BLACK);
             uiDrawHeader("OTA Uploader");
-            for (int i = 0; i < 4; i++) {
-                int y = BODY_Y + 4 + i * 13;
+            for (int i = 0; i < count; i++) {
+                int y = BODY_Y + 2 + i * 11;
                 bool act = (i == sel);
                 uint16_t bg = act ? themeAccent() : COL_BLACK;
                 uint16_t fg = act ? COL_BLACK : COL_WHITE;
-                gfx->fillRoundRect(4, y, SCREEN_W - 8, 11, 2, bg);
+                gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                 gfx->setTextColor(fg, bg);
-                gfx->setCursor(8, y + 2);
+                gfx->setCursor(6, y + 1);
                 gfx->print(items[i]);
             }
-            uiDrawFooter("A:Select B:Dn C:Back");
+            uiDrawFooter("A:Select B:Dn H-C:Ex");
         }
 
         BtnEvent ev = halPollButtons();
         if (ev == BTN_B_SHORT) {
-            sel = (sel + 1) % 4;
+            sel = (sel + 1) % count;
             redraw = true;
         } else if (ev == BTN_C_SHORT) {
-            sel = (sel + 3) % 4;
+            sel = (sel + count - 1) % count;
             redraw = true;
         } else if (ev == BTN_C_LONG) {
             return;
@@ -718,7 +745,7 @@ void appOtaRun() {
                     runWebPortal(false);
                 } else if (cfg.wifiSsid.length() > 0 && connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
                     runWebPortal(false);
-                } else if (scanAndPickWifi()) {
+                } else if (wifiScanAndPick()) {
                     runWebPortal(false);
                 }
                 redraw = true;
@@ -726,9 +753,15 @@ void appOtaRun() {
                 runWebPortal(true);
                 redraw = true;
             } else if (sel == 2) {
-                if (scanAndPickWifi()) {
+                if (wifiScanAndPick()) {
                     runWebPortal(false);
                 }
+                redraw = true;
+            } else if (connected && sel == 3) {
+                WiFi.disconnect(true);
+                WiFi.mode(WIFI_OFF);
+                uiDrawMessage("Wi-Fi", "Disconnected", "Battery saved", COL_YELLOW);
+                delay(700);
                 redraw = true;
             } else {
                 return;
@@ -738,3 +771,4 @@ void appOtaRun() {
         delay(15);
     }
 }
+
