@@ -603,4 +603,175 @@ void halPowerOff() {
 }
 
 void halCheckIdleAndSleep() {
-    if (cfg.sleepSec == 0 
+    if (cfg.sleepSec == 0 || g_sleepInhibit) return;
+    uint32_t idleMs = millis() - g_lastActivityMs;
+    uint32_t sleepMs = (uint32_t)cfg.sleepSec * 1000UL;
+
+    if (!s_dimmed && idleMs >= (sleepMs * 3) / 4) {
+        s_dimmed = true;
+        halSetBrightness(15);
+    }
+    if (idleMs >= sleepMs) {
+        if (cfg.idleMode == IDLE_SCREEN_SAVER) {
+            halEnterScreenSaver(true);
+        } else if (cfg.idleMode == IDLE_POCKET_LOCK) {
+            halEnterPocketLock();
+        } else {
+            halEnterDeepSleep();
+        }
+    }
+}
+
+void settingsLoad() {
+    s_prefs.begin("stickstudy", true);
+    cfg.wifiSsid        = s_prefs.getString("ssid", "");
+    cfg.wifiPass        = s_prefs.getString("pass", "");
+    cfg.brightness      = s_prefs.getUChar("bright", 80);
+    cfg.themeIdx        = s_prefs.getUChar("theme", 0);
+    cfg.useCustomColors = s_prefs.getBool("custCol", false);
+    cfg.colPrimaryIdx   = s_prefs.getUChar("cPrim", 0);
+    cfg.colSecondaryIdx = s_prefs.getUChar("cSec", 12);
+    cfg.colTextIdx      = s_prefs.getUChar("cTxt", 10);
+    cfg.colBgIdx        = s_prefs.getUChar("cBg", 15);
+    cfg.utcOffsetMin    = s_prefs.getShort("utcMin", 330); // Default UTC+05:30
+    cfg.kbGridMode      = s_prefs.getBool("kbGrid", true); // Default 2D Grid (B-H, C-V)
+    cfg.idleMode        = s_prefs.getUChar("idleMd", IDLE_SCREEN_SAVER);
+    cfg.sleepSec        = s_prefs.getUShort("sleepSec", 180);
+    cfg.bootWifiAsk     = s_prefs.getBool("bootWifi", true);
+    cfg.buzzerOn        = s_prefs.getBool("buzzer", true);
+    cfg.pomFocusMin     = s_prefs.getUChar("pomFocus", 25);
+    cfg.pomBreakMin     = s_prefs.getUChar("pomBreak", 5);
+    s_prefs.end();
+
+    if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
+    if (cfg.brightness < 10 || cfg.brightness > 100) cfg.brightness = 80;
+    if (cfg.colPrimaryIdx >= PALETTE_COUNT) cfg.colPrimaryIdx = 0;
+    if (cfg.colSecondaryIdx >= PALETTE_COUNT) cfg.colSecondaryIdx = 12;
+    if (cfg.colTextIdx >= PALETTE_COUNT) cfg.colTextIdx = 10;
+    if (cfg.colBgIdx >= PALETTE_COUNT) cfg.colBgIdx = 15;
+    if (cfg.idleMode > IDLE_SCREEN_SAVER) cfg.idleMode = IDLE_SCREEN_SAVER;
+}
+
+void settingsSave() {
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putUChar("bright", cfg.brightness);
+    s_prefs.putUChar("theme", cfg.themeIdx);
+    s_prefs.putBool("custCol", cfg.useCustomColors);
+    s_prefs.putUChar("cPrim", cfg.colPrimaryIdx);
+    s_prefs.putUChar("cSec", cfg.colSecondaryIdx);
+    s_prefs.putUChar("cTxt", cfg.colTextIdx);
+    s_prefs.putUChar("cBg", cfg.colBgIdx);
+    s_prefs.putShort("utcMin", cfg.utcOffsetMin);
+    s_prefs.putBool("kbGrid", cfg.kbGridMode);
+    s_prefs.putUChar("idleMd", cfg.idleMode);
+    s_prefs.putUShort("sleepSec", cfg.sleepSec);
+    s_prefs.putBool("bootWifi", cfg.bootWifiAsk);
+    s_prefs.putBool("buzzer", cfg.buzzerOn);
+    s_prefs.putUChar("pomFocus", cfg.pomFocusMin);
+    s_prefs.putUChar("pomBreak", cfg.pomBreakMin);
+    s_prefs.end();
+}
+
+void settingsSaveWifi(const String& ssid, const String& pass) {
+    cfg.wifiSsid = ssid;
+    cfg.wifiPass = pass;
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putString("ssid", ssid);
+    s_prefs.putString("pass", pass);
+    s_prefs.end();
+}
+
+void settingsClearWifi() {
+    settingsSaveWifi("", "");
+}
+
+void settingsResetDefaults() {
+    s_prefs.begin("stickstudy", false);
+    s_prefs.clear();
+    s_prefs.end();
+    settingsLoad();
+    halSetBrightness(cfg.brightness);
+}
+
+uint16_t pageMemLoad(const String& path) {
+    Preferences p;
+    p.begin("pages", true);
+    uint16_t pg = p.getUShort(hashPathKey(path).c_str(), 0);
+    p.end();
+    return pg;
+}
+
+void pageMemSave(const String& path, uint16_t page) {
+    Preferences p;
+    p.begin("pages", false);
+    p.putUShort(hashPathKey(path).c_str(), page);
+    p.end();
+}
+
+std::vector<String> pinsLoadAll() {
+    std::vector<String> list;
+    Preferences p;
+    p.begin("pins", true);
+    String raw = p.getString("list", "");
+    p.end();
+    int start = 0;
+    while (start < (int)raw.length()) {
+        int sep = raw.indexOf('\n', start);
+        if (sep < 0) sep = raw.length();
+        String item = raw.substring(start, sep);
+        item.trim();
+        if (item.length() > 0 && LittleFS.exists(item)) {
+            list.push_back(item);
+        }
+        start = sep + 1;
+    }
+    return list;
+}
+
+static void pinsSaveAll(const std::vector<String>& list) {
+    String raw;
+    for (size_t i = 0; i < list.size(); i++) {
+        if (i > 0) raw += "\n";
+        raw += list[i];
+    }
+    Preferences p;
+    p.begin("pins", false);
+    p.putString("list", raw);
+    p.end();
+}
+
+bool pinsIsPinned(const String& path) {
+    auto list = pinsLoadAll();
+    for (const auto& s : list) {
+        if (s == path) return true;
+    }
+    return false;
+}
+
+bool pinsToggle(const String& path) {
+    auto list = pinsLoadAll();
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i] == path) {
+            list.erase(list.begin() + i);
+            pinsSaveAll(list);
+            return false;
+        }
+    }
+    if (list.size() < 12) {
+        list.push_back(path);
+        pinsSaveAll(list);
+        return true;
+    }
+    return false;
+}
+
+void pinsRemove(const String& path) {
+    auto list = pinsLoadAll();
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i] == path) {
+            list.erase(list.begin() + i);
+            pinsSaveAll(list);
+            return;
+        }
+    }
+}
