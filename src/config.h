@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "1.0"
+#define FW_VERSION "2.0"
 #define SCREEN_W 160
 #define SCREEN_H 82
 
@@ -10,7 +10,12 @@
 #define BODY_Y   HEADER_H
 #define BODY_H   (SCREEN_H - HEADER_H - FOOTER_H)
 
-// RGB565 Colors (version-safe across Arduino_GFX releases)
+// M5StickC Plus2 built-in BM8563 RTC I2C pins
+#define PIN_RTC_SDA   21
+#define PIN_RTC_SCL   22
+#define BM8563_ADDR   0x51
+
+// RGB565 Base Colors
 #define COL_BLACK     0x0000
 #define COL_WHITE     0xFFFF
 #define COL_GRAY      0x7BEF
@@ -23,9 +28,14 @@
 #define COL_RED       0xF800
 #define COL_YELLOW    0xFFE0
 #define COL_BLUE      0x3B9F
+#define COL_PINK      0xF81F
+#define COL_ORANGE    0xFC00
+#define COL_MINT      0x47F4
+#define COL_NAVY      0x000B
+#define COL_CHARCOAL  0x18E3
+#define COL_DARKTEAL  0x0210
 
-// LEDC PWM channels (ESP32 Arduino Core 2.x)
-// Ch 0 = Timer 0 (Backlight); Ch 2 = Timer 1 (Buzzer) so beeps never kill backlight
+// LEDC PWM channels (Ch 0 = Timer 0 Backlight; Ch 2 = Timer 1 Buzzer)
 #define LEDC_CH_BL    0
 #define LEDC_CH_BUZ   2
 
@@ -43,10 +53,43 @@ enum AppId : uint8_t {
     APP_MENU = 0,
     APP_OTA,
     APP_FILES,
+    APP_ROUTINE,
     APP_CALC,
     APP_POMODORO,
+    APP_CLOCK,
     APP_SETTINGS
 };
+
+enum IdleMode : uint8_t {
+    IDLE_DIRECT_SLEEP = 0,
+    IDLE_POCKET_LOCK  = 1,
+    IDLE_SCREEN_SAVER = 2
+};
+
+struct ColorOpt {
+    const char* name;
+    uint16_t rgb565;
+};
+
+static const ColorOpt COLOR_PALETTE[] = {
+    { "Cyan",     COL_CYAN     }, // 0
+    { "Green",    COL_GREEN    }, // 1
+    { "Amber",    COL_AMBER    }, // 2
+    { "Violet",   COL_VIOLET   }, // 3
+    { "Red",      COL_RED      }, // 4
+    { "Blue",     COL_BLUE     }, // 5
+    { "Pink",     COL_PINK     }, // 6
+    { "Yellow",   COL_YELLOW   }, // 7
+    { "Orange",   COL_ORANGE   }, // 8
+    { "Mint",     COL_MINT     }, // 9
+    { "White",    COL_WHITE    }, // 10
+    { "Gray",     COL_GRAY     }, // 11
+    { "DarkTeal", COL_DARKTEAL }, // 12
+    { "Navy",     COL_NAVY     }, // 13
+    { "Charcoal", COL_CHARCOAL }, // 14
+    { "Black",    COL_BLACK    }  // 15
+};
+static const uint8_t PALETTE_COUNT = sizeof(COLOR_PALETTE) / sizeof(COLOR_PALETTE[0]);
 
 struct ThemeDef {
     const char* name;
@@ -60,6 +103,8 @@ static const ThemeDef THEMES[] = {
     { "Amber",  COL_AMBER,  0x8280 },
     { "Violet", COL_VIOLET, 0x50D0 },
     { "Red",    COL_RED,    0x7800 },
+    { "Blue",   COL_BLUE,   0x11D0 },
+    { "Pink",   COL_PINK,   0x780F },
     { "Mono",   COL_WHITE,  0x4208 }
 };
 static const uint8_t THEME_COUNT = sizeof(THEMES) / sizeof(THEMES[0]);
@@ -67,12 +112,19 @@ static const uint8_t THEME_COUNT = sizeof(THEMES) / sizeof(THEMES[0]);
 struct DeviceSettings {
     String wifiSsid;
     String wifiPass;
-    uint8_t brightness;    // 15..100
-    uint8_t themeIdx;      // 0..THEME_COUNT-1
-    uint16_t sleepSec;     // 0=Off, 30, 60, 180, 300
-    bool pocketLock;
+    uint8_t brightness;       // 10..100 (10 levels)
+    uint8_t themeIdx;         // 0..THEME_COUNT-1
+    bool useCustomColors;     // Custom Primary/Secondary/Text/Bg
+    uint8_t colPrimaryIdx;
+    uint8_t colSecondaryIdx;
+    uint8_t colTextIdx;
+    uint8_t colBgIdx;
+    int16_t utcOffsetMin;     // Minutes from UTC (+330 = UTC+05:30)
+    bool kbGridMode;          // true = 2D Grid (B:Horiz, C:Vert), false = Linear
+    uint8_t idleMode;         // IdleMode enum
+    uint16_t sleepSec;        // 0=Off, 30, 60, 180, 300
     bool bootWifiAsk;
     bool buzzerOn;
-    uint8_t pomFocusMin;   // 10, 15, 25, 45
-    uint8_t pomBreakMin;   // 3, 5, 10
+    uint8_t pomFocusMin;      // 10, 15, 25, 45
+    uint8_t pomBreakMin;      // 3, 5, 10
 };
