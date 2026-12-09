@@ -144,7 +144,7 @@ static bool jpgPanCallback(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_
     }
     if (sy + dh <= 0) return true;
 
-    static uint16_t rowBuf[SCREEN_W];
+    static uint16_t rowBuf[320];
     for (int16_t r = 0; r < (int16_t)h; r++) {
         int16_t outY0 = sy + r * 2;
         if (outY0 >= SCREEN_H) break;
@@ -243,10 +243,10 @@ static void openImageViewer(const FileEntry& fe) {
                     const int16_t mx = SCREEN_W - mw - 2, my = 2;
                     gfx->fillRect(mx, my, mw, mh, COL_BLACK);
                     gfx->drawRect(mx, my, mw, mh, COL_GRAY);
-                    int16_t vw = max((int16_t)4, (int16_t)((int32_t)SCREEN_W * (mw - 2) / effW));
-                    int16_t vh = max((int16_t)3, (int16_t)((int32_t)SCREEN_H * (mh - 2) / effH));
-                    int16_t vx = mx + 1 + (int16_t)((int32_t)s_panX * (mw - 2 - vw) / max((int16_t)1, maxPanX));
-                    int16_t vy = my + 1 + (int16_t)((int32_t)s_panY * (mh - 2 - vh) / max((int16_t)1, maxPanY));
+                    int16_t vw = std::max<int16_t>(4, (int16_t)((int32_t)SCREEN_W * (mw - 2) / effW));
+                    int16_t vh = std::max<int16_t>(3, (int16_t)((int32_t)SCREEN_H * (mh - 2) / effH));
+                    int16_t vx = mx + 1 + (int16_t)((int32_t)s_panX * (mw - 2 - vw) / std::max<int16_t>(1, maxPanX));
+                    int16_t vy = my + 1 + (int16_t)((int32_t)s_panY * (mh - 2 - vh) / std::max<int16_t>(1, maxPanY));
                     gfx->drawRect(vx, vy, vw, vh, themeAccent());
                 }
 
@@ -542,4 +542,104 @@ static void showFileActionMenu(const FileEntry& fe) {
             } else if (sel == 1) {
                 pinsToggle(fe.path);
                 halBeep(1700, 25);
-   
+            } else if (sel == 2) {
+                if (uiConfirmDialog("Delete File", fe.name.c_str())) {
+                    LittleFS.remove(fe.path);
+                    pinsRemove(fe.path);
+                }
+            }
+            return;
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
+
+void appFilesRun() {
+    int sel = 0;
+    int top = 0;
+    bool reload = true;
+    bool redraw = true;
+    std::vector<FileEntry> list;
+
+    while (true) {
+        if (reload) {
+            reload = false;
+            list = loadAllFiles();
+            if (sel >= (int)list.size()) sel = (list.size() > 0) ? (list.size() - 1) : 0;
+            top = 0;
+            redraw = true;
+        }
+
+        if (redraw) {
+            redraw = false;
+            gfx->fillScreen(COL_BLACK);
+            uiDrawHeader("Files & Formulas");
+
+            if (list.empty()) {
+                gfx->setTextSize(1);
+                gfx->setTextColor(COL_GRAY, COL_BLACK);
+                gfx->setCursor(10, 26);
+                gfx->print("No study files yet!");
+                gfx->setCursor(10, 40);
+                gfx->print("Open OTA to upload");
+                gfx->setCursor(10, 50);
+                gfx->print("notes, PDFs or images.");
+                uiDrawFooter("C: Back to Menu");
+            } else {
+                const int VISIBLE = 5;
+                if (sel < top) top = sel;
+                if (sel >= top + VISIBLE) top = sel - VISIBLE + 1;
+
+                for (int i = 0; i < VISIBLE && (top + i) < (int)list.size(); i++) {
+                    int idx = top + i;
+                    const auto& fe = list[idx];
+                    int y = BODY_Y + 2 + i * 11;
+                    bool act = (idx == sel);
+                    uint16_t bg = act ? themeAccent() : COL_BLACK;
+                    uint16_t fg = act ? COL_BLACK : (fe.isPinned ? COL_YELLOW : COL_WHITE);
+
+                    gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
+                    gfx->setTextColor(fg, bg);
+                    gfx->setCursor(4, y + 1);
+                    if (fe.isPinned) gfx->print("*");
+                    gfx->print(fe.isImg ? "[I]" : "[T]");
+                    String nm = fe.name;
+                    int maxLen = fe.isPinned ? 15 : 16;
+                    if ((int)nm.length() > maxLen) nm = nm.substring(0, maxLen);
+                    gfx->print(nm);
+
+                    gfx->setCursor(SCREEN_W - 28, y + 1);
+                    if (fe.size >= 1024) gfx->printf("%uK", (unsigned)(fe.size / 1024));
+                    else gfx->printf("%uB", (unsigned)fe.size);
+                }
+                uiDrawFooter("A:Open H-A:Opt H-C:Ex");
+            }
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (list.empty()) {
+            if (ev == BTN_C_SHORT || ev == BTN_C_LONG || ev == BTN_A_SHORT) return;
+        } else {
+            if (ev == BTN_B_SHORT) {
+                sel = (sel + 1) % list.size();
+                redraw = true;
+            } else if (ev == BTN_C_SHORT) {
+                sel = (sel + list.size() - 1) % list.size();
+                redraw = true;
+            } else if (ev == BTN_C_LONG) {
+                return;
+            } else if (ev == BTN_A_SHORT) {
+                halBeep(1400, 15);
+                if (list[sel].isImg) openImageViewer(list[sel]);
+                else openTextReader(list[sel]);
+                reload = true;
+            } else if (ev == BTN_A_LONG) {
+                showFileActionMenu(list[sel]);
+                reload = true;
+            }
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
