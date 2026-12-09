@@ -255,11 +255,18 @@ void appCalcRun() {
                         halBeep(400, 80);
                     }
                 }
-            } else if (strcmp(key, "+-") == 0) {
-                if (expr.startsWith("-")) expr.remove(0, 1);
-                else expr = "-" + expr;
-                justEvaluated = false;
+        
+               } else if (strcmp(key, "+-") == 0) {
+                if (justEvaluated) {
+                    expr = resultStr.startsWith("-") ? resultStr.substring(1) : ("-" + resultStr);
+                    justEvaluated = false;
+                } else {
+                    if (expr.startsWith("-")) expr.remove(0, 1);
+                    else expr = "-" + expr;
+                }
             } else if (strcmp(key, "rt") == 0) {
+
+                    
                 if (justEvaluated) { expr = "r(" + resultStr + ")"; justEvaluated = false; }
                 else expr += "r(";
             } else {
