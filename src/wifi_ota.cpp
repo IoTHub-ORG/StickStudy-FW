@@ -1,0 +1,738 @@
+#include "wifi_ota.h"
+#include "hal.h"
+#include "ui.h"
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+
+static WebServer s_server(80);
+static DNSServer s_dns;
+static File s_uploadFile;
+static String s_uploadPath;
+
+// Dark-mode mobile-first WebUI stored in Flash (PROGMEM)
+// Includes: Notes editor, Color Image -> Baseline JPEG converter (160x82 or Wide Diagram Pan/Scroll),
+// and Client-side PDF -> Text or Diagram JPEG converter!
+static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>StickStudy OTA</title>
+<style>
+  :root{--bg:#0b0f14;--card:#141b24;--border:#243040;--acc:#00e5ff;--txt:#e6edf3;--mut:#8b949e;--ok:#3fb950;--err:#f85149;}
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;}
+  body{margin:0;padding:12px;background:var(--bg);color:var(--txt);max-width:540px;margin:auto;}
+  h1{font-size:1.25rem;margin:0 0 6px;color:var(--acc);display:flex;justify-content:space-between;align-items:center;}
+  .badge{font-size:.75rem;background:#1c2735;padding:3px 8px;border-radius:12px;color:var(--txt);}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;}
+  h2{font-size:.95rem;margin:0 0 8px;color:var(--acc);}
+  label{display:block;font-size:.8rem;color:var(--mut);margin:6px 0 3px;}
+  input,textarea,select,button{width:100%;padding:9px 10px;border-radius:7px;border:1px solid var(--border);background:#0d131a;color:var(--txt);font-size:.9rem;}
+  textarea{min-height:95px;resize:vertical;font-family:monospace;}
+  button{background:var(--acc);color:#000;font-weight:700;border:none;margin-top:8px;cursor:pointer;}
+  button.sec{background:#1f2a38;color:var(--txt);border:1px solid var(--border);}
+  button.del{background:#3a1619;color:#ff8b8b;padding:5px 8px;width:auto;margin:0;font-size:.75rem;}
+  button.pin{background:#2d2612;color:#ffd54f;padding:5px 8px;width:auto;margin:0 4px 0 0;font-size:.75rem;}
+  .row{display:flex;gap:8px;align-items:center;}
+  .row>*{flex:1;}
+  .bar{height:8px;background:#1f2a38;border-radius:4px;overflow:hidden;margin:6px 0;}
+  .bar>div{height:100%;background:var(--acc);width:0%;transition:width .3s;}
+  .file-item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:.85rem;gap:6px;}
+  .file-item:last-child{border-bottom:none;}
+  .fname{word-break:break-all;flex:1;}
+  .fsize{font-size:.72rem;color:var(--mut);}
+  #status{font-size:.82rem;padding:8px;border-radius:6px;margin-bottom:10px;display:none;}
+  .ok{background:#122b1a;color:var(--ok);border:1px solid #235332;}
+  .err{background:#2d1417;color:var(--err);border:1px solid #5c2227;}
+  canvas{display:block;max-width:100%;margin:8px auto;border:1px solid var(--border);border-radius:4px;background:#000;}
+  .hint{font-size:.75rem;color:var(--mut);margin-top:4px;line-height:1.35;}
+</style>
+</head>
+<body>
+<h1>StickStudy OTA <span class="badge" id="bat">--%</span></h1>
+<div id="status"></div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;font-size:.8rem;">
+    <span>LittleFS Storage</span>
+    <span id="fsText">Loading...</span>
+  </div>
+  <div class="bar"><div id="fsBar"></div></div>
+</div>
+
+<div class="card">
+  <h2>1. Quick Text / Formula Note</h2>
+  <div class="row">
+    <input id="noteName" placeholder="trig_identities.txt">
+    <select id="notePin" style="max-width:140px;">
+      <option value="0">Normal Note</option>
+      <option value="1">Formula Sheet</option>
+    </select>
+  </div>
+  <textarea id="noteBody" placeholder="Paste formulas, definitions, or revision notes here..."></textarea>
+  <button onclick="saveNote()">Save Note to StickC</button>
+</div>
+
+<div class="card">
+  <h2>2. Color Image / Wide Diagram (.jpg)</h2>
+  <input type="file" id="imgFile" accept="image/*" onchange="previewImg()">
+  <div class="row">
+    <div>
+      <label>Size Mode</label>
+      <select id="imgMode" onchange="previewImg()">
+        <option value="160x82">Fit Screen (160x82)</option>
+        <option value="320x160">Wide Diagram (320x160 Pan)</option>
+        <option value="480x240">HD Diagram (480x240 Pan)</option>
+      </select>
+    </div>
+    <div>
+      <label>JPEG Quality</label>
+      <select id="imgQual" onchange="previewImg()">
+        <option value="0.82" selected>High (82%)</option>
+        <option value="0.65">Medium (65%)</option>
+        <option value="0.92">Ultra (92%)</option>
+      </select>
+    </div>
+  </div>
+  <div class="row">
+    <input id="imgName" placeholder="diagram.jpg">
+    <select id="imgPin" style="max-width:140px;">
+      <option value="0">Normal Image</option>
+      <option value="1">Formula Sheet</option>
+    </select>
+  </div>
+  <canvas id="imgCanvas" width="160" height="82" style="display:none;"></canvas>
+  <button onclick="uploadImage()">Convert & Upload Baseline JPG</button>
+  <div class="hint">Auto-converts any phone photo/PNG/WEBP into a baseline 24-bit JPEG readable by the ESP32.</div>
+</div>
+
+<div class="card">
+  <h2>3. PDF / Document Importer</h2>
+  <input type="file" id="docFile" accept=".pdf,.txt,.md,.csv">
+  <div class="row">
+    <div>
+      <label>PDF Conversion Mode</label>
+      <select id="pdfMode">
+        <option value="txt">Extract Text (.txt Reader)</option>
+        <option value="img160">Render Pages as JPG (160x82)</option>
+        <option value="img320">Render Pages as Wide JPG (320x160)</option>
+      </select>
+    </div>
+    <div>
+      <label>Max Pages</label>
+      <input id="pdfMax" type="number" value="5" min="1" max="20">
+    </div>
+  </div>
+  <button onclick="importDocument()">Convert & Upload Document</button>
+  <div class="hint">PDFs are converted directly inside your phone's browser before sending to the ESP32. (For PDF conversion, keep mobile data on or connect StickC to your Wi-Fi.)</div>
+</div>
+
+<div class="card">
+  <h2>4. Saved Files on Device</h2>
+  <div id="fileList">Loading files...</div>
+  <button class="sec" onclick="loadFiles()">Refresh List</button>
+</div>
+
+<script>
+function toast(msg, isErr){
+  const el = document.getElementById('status');
+  el.textContent = msg;
+  el.className = isErr ? 'err' : 'ok';
+  el.style.display = 'block';
+  setTimeout(()=>{ el.style.display='none'; }, 4500);
+}
+
+function cleanName(name, ext){
+  let base = (name||'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if(!base.toLowerCase().endsWith(ext)) base += ext;
+  if(base.length > 28) base = base.slice(0, 28 - ext.length) + ext;
+  return base;
+}
+
+async function loadStatus(){
+  try{
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    document.getElementById('bat').textContent = d.bat + '% (' + d.volts + 'V)';
+    const usedKB = (d.used/1024).toFixed(1);
+    const totKB = (d.total/1024).toFixed(0);
+    const pct = d.total ? Math.min(100, (d.used*100/d.total)).toFixed(1) : 0;
+    document.getElementById('fsText').textContent = usedKB + ' / ' + totKB + ' KB (' + pct + '%)';
+    document.getElementById('fsBar').style.width = pct + '%';
+  }catch(e){}
+}
+
+async function loadFiles(){
+  try{
+    const r = await fetch('/api/files');
+    const arr = await r.json();
+    const box = document.getElementById('fileList');
+    if(!arr.length){ box.innerHTML='<div class="hint">No files uploaded yet.</div>'; return; }
+    box.innerHTML = arr.map(f => `
+      <div class="file-item">
+        <div class="fname">${f.pin ? '&#9733; ' : ''}${f.name}<div class="fsize">${(f.size/1024).toFixed(1)} KB</div></div>
+        <button class="pin" onclick="togglePin('${encodeURIComponent(f.path)}')">${f.pin ? 'Unpin' : 'Pin'}</button>
+        <button class="del" onclick="delFile('${encodeURIComponent(f.path)}')">Del</button>
+      </div>`).join('');
+  }catch(e){ toast('Failed to load files', true); }
+}
+
+async function togglePin(p){
+  await fetch('/api/pin?path=' + p, {method:'POST'});
+  loadFiles();
+}
+
+async function delFile(p){
+  if(!confirm('Delete ' + decodeURIComponent(p) + '?')) return;
+  await fetch('/api/delete?path=' + p, {method:'POST'});
+  toast('Deleted file');
+  loadFiles(); loadStatus();
+}
+
+async function uploadBlob(filename, blob, pin){
+  const fd = new FormData();
+  fd.append('file', blob, filename);
+  const url = '/upload?name=' + encodeURIComponent(filename) + '&pin=' + (pin ? '1' : '0');
+  const r = await fetch(url, { method:'POST', body:fd });
+  if(!r.ok) throw new Error('Upload failed');
+}
+
+async function saveNote(){
+  const name = cleanName(document.getElementById('noteName').value.trim() || 'note', '.txt');
+  const body = document.getElementById('noteBody').value;
+  const pin = document.getElementById('notePin').value === '1';
+  if(!body.trim()){ toast('Note text is empty', true); return; }
+  try{
+    await uploadBlob(name, new Blob([body], {type:'text/plain'}), pin);
+    toast('Saved ' + name);
+    document.getElementById('noteBody').value = '';
+    loadFiles(); loadStatus();
+  }catch(e){ toast(e.message, true); }
+}
+
+let loadedImg = null;
+function previewImg(){
+  const inp = document.getElementById('imgFile');
+  if(!inp.files.length) return;
+  const f = inp.files[0];
+  if(!document.getElementById('imgName').value) {
+    document.getElementById('imgName').value = f.name.replace(/\.[^.]+$/, '') + '.jpg';
+  }
+  const reader = new FileReader();
+  reader.onload = ev => {
+    const im = new Image();
+    im.onload = () => {
+      loadedImg = im;
+      renderImgCanvas();
+    };
+    im.src = ev.target.result;
+  };
+  reader.readAsDataURL(f);
+}
+
+function renderImgCanvas(){
+  if(!loadedImg) return;
+  const [tw, th] = document.getElementById('imgMode').value.split('x').map(Number);
+  const cv = document.getElementById('imgCanvas');
+  cv.width = tw; cv.height = th;
+  cv.style.display = 'block';
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, tw, th);
+  const sc = Math.min(tw / loadedImg.width, th / loadedImg.height);
+  const dw = Math.round(loadedImg.width * sc);
+  const dh = Math.round(loadedImg.height * sc);
+  ctx.drawImage(loadedImg, Math.floor((tw-dw)/2), Math.floor((th-dh)/2), dw, dh);
+}
+
+async function uploadImage(){
+  if(!loadedImg){ toast('Select an image first', true); return; }
+  renderImgCanvas();
+  const cv = document.getElementById('imgCanvas');
+  const q = parseFloat(document.getElementById('imgQual').value);
+  const name = cleanName(document.getElementById('imgName').value.trim() || 'image', '.jpg');
+  const pin = document.getElementById('imgPin').value === '1';
+  cv.toBlob(async blob => {
+    try{
+      await uploadBlob(name, blob, pin);
+      toast('Uploaded ' + name + ' (' + (blob.size/1024).toFixed(1) + ' KB)');
+      loadFiles(); loadStatus();
+    }catch(e){ toast(e.message, true); }
+  }, 'image/jpeg', q);
+}
+
+function loadPdfJs(){
+  return new Promise((res, rej) => {
+    if(window.pdfjsLib) return res(window.pdfjsLib);
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    s.onload = () => {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      res(window.pdfjsLib);
+    };
+    s.onerror = () => rej(new Error('PDF engine needs internet in browser (switch to Wi-Fi mode or paste text in box 1).'));
+    document.head.appendChild(s);
+  });
+}
+
+async function importDocument(){
+  const inp = document.getElementById('docFile');
+  if(!inp.files.length){ toast('Pick a PDF or TXT file first', true); return; }
+  const f = inp.files[0];
+  const lower = f.name.toLowerCase();
+
+  if(!lower.endsWith('.pdf')){
+    const txt = await f.text();
+    const name = cleanName(f.name.replace(/\.[^.]+$/, ''), '.txt');
+    await uploadBlob(name, new Blob([txt], {type:'text/plain'}), false);
+    toast('Uploaded ' + name);
+    loadFiles(); loadStatus();
+    return;
+  }
+
+  try{
+    toast('Loading PDF engine...');
+    const pdfjs = await loadPdfJs();
+    const data = new Uint8Array(await f.arrayBuffer());
+    const pdf = await pdfjs.getDocument({data}).promise;
+    const maxP = Math.min(pdf.numPages, parseInt(document.getElementById('pdfMax').value) || 5);
+    const mode = document.getElementById('pdfMode').value;
+    const base = f.name.replace(/\.pdf$/i, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 16);
+
+    if(mode === 'txt'){
+      let fullText = '';
+      for(let p=1; p<=maxP; p++){
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        fullText += '--- Page ' + p + ' ---\n';
+        fullText += content.items.map(it => it.str).join(' ') + '\n\n';
+      }
+      const fname = cleanName(base, '.txt');
+      await uploadBlob(fname, new Blob([fullText], {type:'text/plain'}), false);
+      toast('Extracted ' + maxP + ' pages -> ' + fname);
+    } else {
+      const tw = (mode === 'img320') ? 320 : 160;
+      const th = (mode === 'img320') ? 160 : 82;
+      const cv = document.createElement('canvas');
+      cv.width = tw; cv.height = th;
+      const ctx = cv.getContext('2d');
+      for(let p=1; p<=maxP; p++){
+        toast('Rendering page ' + p + '/' + maxP + '...');
+        const page = await pdf.getPage(p);
+        const vp0 = page.getViewport({scale:1});
+        const sc = Math.min(tw / vp0.width, th / vp0.height);
+        const vp = page.getViewport({scale:sc});
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, tw, th);
+        ctx.save();
+        ctx.translate((tw - vp.width)/2, (th - vp.height)/2);
+        await page.render({canvasContext:ctx, viewport:vp}).promise;
+        ctx.restore();
+        const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.80));
+        const fname = cleanName(base + '_p' + p, '.jpg');
+        await uploadBlob(fname, blob, false);
+      }
+      toast('Uploaded ' + maxP + ' PDF page images!');
+    }
+    loadFiles(); loadStatus();
+  }catch(e){ toast(e.message, true); }
+}
+
+loadStatus();
+loadFiles();
+</script>
+</body>
+</html>
+)rawliteral";
+
+static String jsonEscape(const String& s) {
+    String out;
+    for (size_t i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
+static void setupWebRoutes() {
+    s_server.on("/", HTTP_GET, []() {
+        s_server.send_P(200, "text/html", WEBUI_HTML);
+    });
+
+    s_server.on("/api/status", HTTP_GET, []() {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+            "{\"used\":%u,\"total\":%u,\"bat\":%u,\"volts\":\"%.2f\"}",
+            (unsigned)LittleFS.usedBytes(),
+            (unsigned)LittleFS.totalBytes(),
+            (unsigned)halGetBatteryPercent(),
+            halGetBatteryVoltage()
+        );
+        s_server.send(200, "application/json", buf);
+    });
+
+    s_server.on("/api/files", HTTP_GET, []() {
+        String json = "[";
+        bool first = true;
+        auto scanDir = [&](const char* dirPath) {
+            File dir = LittleFS.open(dirPath);
+            if (!dir || !dir.isDirectory()) return;
+            File f = dir.openNextFile();
+            while (f) {
+                if (!f.isDirectory()) {
+                    String fp = String(f.path());
+                    if (!fp.startsWith("/")) fp = String(dirPath) + "/" + fp;
+                    fp.replace("//", "/");
+                    String fname = fp;
+                    int slash = fname.lastIndexOf('/');
+                    if (slash >= 0) fname = fname.substring(slash + 1);
+                    if (!first) json += ",";
+                    first = false;
+                    json += "{\"name\":\"" + jsonEscape(fname) +
+                            "\",\"path\":\"" + jsonEscape(fp) +
+                            "\",\"size\":" + String(f.size()) +
+                            ",\"pin\":" + String(pinsIsPinned(fp) ? "true" : "false") + "}";
+                }
+                f = dir.openNextFile();
+            }
+        };
+        scanDir("/");
+        scanDir("/formulas");
+        json += "]";
+        s_server.send(200, "application/json", json);
+    });
+
+    s_server.on("/api/pin", HTTP_POST, []() {
+        if (s_server.hasArg("path")) {
+            pinsToggle(s_server.arg("path"));
+        }
+        s_server.send(200, "text/plain", "OK");
+    });
+
+    s_server.on("/api/delete", HTTP_POST, []() {
+        if (s_server.hasArg("path")) {
+            String p = s_server.arg("path");
+            if (LittleFS.exists(p)) LittleFS.remove(p);
+            pinsRemove(p);
+        }
+        s_server.send(200, "text/plain", "OK");
+    });
+
+    s_server.on("/upload", HTTP_POST,
+        []() {
+            if (s_server.hasArg("pin") && s_server.arg("pin") == "1" && s_uploadPath.length() > 0) {
+                if (!pinsIsPinned(s_uploadPath)) pinsToggle(s_uploadPath);
+            }
+            s_server.send(200, "text/plain", "OK");
+        },
+        []() {
+            HTTPUpload& up = s_server.upload();
+            if (up.status == UPLOAD_FILE_START) {
+                String fname = s_server.hasArg("name") ? s_server.arg("name") : up.filename;
+                fname.replace("/", "_");
+                fname.replace("\\", "_");
+                if (fname.length() == 0) fname = "upload.txt";
+                s_uploadPath = "/" + fname;
+                if (LittleFS.exists(s_uploadPath)) LittleFS.remove(s_uploadPath);
+                s_uploadFile = LittleFS.open(s_uploadPath, "w");
+            } else if (up.status == UPLOAD_FILE_WRITE) {
+                if (s_uploadFile) s_uploadFile.write(up.buf, up.currentSize);
+            } else if (up.status == UPLOAD_FILE_END) {
+                if (s_uploadFile) s_uploadFile.close();
+            }
+        }
+    );
+
+    // Captive portal catch-all for AP mode
+    s_server.onNotFound([]() {
+        s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+        s_server.send(302, "text/plain", "");
+    });
+}
+
+static bool connectToWifi(const String& ssid, const String& pass) {
+    uiDrawMessage("Wi-Fi", ("SSID: " + ssid).c_str(), "Connecting...", themeAccent());
+    uiDrawFooter("C:Cancel");
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+
+    uint32_t start = millis();
+    int dots = 0;
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 12000) {
+        if (halPollButtons() == BTN_C_SHORT) {
+            WiFi.disconnect(true);
+            return false;
+        }
+        gfx->fillRect(85, 40, 40, 8, COL_BLACK);
+        gfx->setCursor(85, 40);
+        gfx->setTextColor(COL_GRAY, COL_BLACK);
+        for (int i = 0; i <= (dots % 3); i++) gfx->print(".");
+        dots++;
+        delay(250);
+    }
+    return (WiFi.status() == WL_CONNECTED);
+}
+
+static bool scanAndPickWifi() {
+    uiDrawMessage("Wi-Fi Scan", "Scanning networks...", "Please wait", themeAccent());
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    delay(100);
+    int n = WiFi.scanNetworks();
+    if (n <= 0) {
+        uiDrawMessage("Wi-Fi Scan", "No networks found", "Press any key", COL_RED);
+        delay(1200);
+        return false;
+    }
+    if (n > 12) n = 12;
+
+    int sel = 0;
+    int top = 0;
+    bool redraw = true;
+    while (true) {
+        if (redraw) {
+            redraw = false;
+            gfx->fillScreen(COL_BLACK);
+            uiDrawHeader("Select Wi-Fi");
+            for (int i = 0; i < 5 && (top + i) < n; i++) {
+                int idx = top + i;
+                int y = BODY_Y + 2 + i * 11;
+                bool active = (idx == sel);
+                uint16_t bg = active ? themeAccent() : COL_BLACK;
+                uint16_t fg = active ? COL_BLACK : COL_WHITE;
+                gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(4, y + 1);
+                String s = WiFi.SSID(idx);
+                if (s.length() > 19) s = s.substring(0, 19);
+                gfx->print(s);
+                gfx->setCursor(SCREEN_W - 26, y + 1);
+                gfx->printf("%d", WiFi.RSSI(idx));
+            }
+            uiDrawFooter("A:Pick  B:Dn  C:Back");
+        }
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) {
+            sel = (sel + 1) % n;
+            if (sel < top) top = sel;
+            if (sel >= top + 5) top = sel - 4;
+            redraw = true;
+        } else if (ev == BTN_C_SHORT) {
+            sel = (sel + n - 1) % n;
+            if (sel < top) top = sel;
+            if (sel >= top + 5) top = sel - 4;
+            redraw = true;
+        } else if (ev == BTN_C_LONG) {
+            return false;
+        } else if (ev == BTN_A_SHORT) {
+            String pickedSsid = WiFi.SSID(sel);
+            String pass = (pickedSsid == cfg.wifiSsid) ? cfg.wifiPass : "";
+            if (WiFi.encryptionType(sel) != WIFI_AUTH_OPEN) {
+                if (!uiKeyboardInput("Pass", pass, false)) {
+                    redraw = true;
+                    continue;
+                }
+            }
+            if (connectToWifi(pickedSsid, pass)) {
+                settingsSaveWifi(pickedSsid, pass);
+                halBeep(2000, 40);
+                return true;
+            } else {
+                uiDrawMessage("Wi-Fi Error", "Connection failed!", "Check password", COL_RED);
+                delay(1500);
+                redraw = true;
+            }
+        }
+        delay(15);
+    }
+}
+
+static void runWebPortal(bool apMode) {
+    g_sleepInhibit = true; // Keep awake during OTA transfers
+    if (apMode) {
+        WiFi.mode(WIFI_AP);
+        WiFi.softAP("StickStudy-AP", "12345678");
+        delay(100);
+        s_dns.start(53, "*", WiFi.softAPIP());
+    }
+
+    setupWebRoutes();
+    s_server.begin();
+
+    String ipStr = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+
+    gfx->fillScreen(COL_BLACK);
+    uiDrawHeader(apMode ? "OTA: AP Mode" : "OTA: Wi-Fi");
+    gfx->setTextSize(1);
+    if (apMode) {
+        gfx->setTextColor(themeAccent(), COL_BLACK);
+        gfx->setCursor(4, 16);
+        gfx->print("SSID: StickStudy-AP");
+        gfx->setTextColor(COL_WHITE, COL_BLACK);
+        gfx->setCursor(4, 27);
+        gfx->print("PASS: 12345678");
+    } else {
+        gfx->setTextColor(themeAccent(), COL_BLACK);
+        gfx->setCursor(4, 16);
+        String s = "Net: " + cfg.wifiSsid;
+        if (s.length() > 25) s = s.substring(0, 25);
+        gfx->print(s);
+        gfx->setTextColor(COL_GREEN, COL_BLACK);
+        gfx->setCursor(4, 27);
+        gfx->print("Status: Connected");
+    }
+
+    gfx->drawRoundRect(3, 39, SCREEN_W - 6, 18, 3, themeAccent());
+    gfx->setTextColor(COL_YELLOW, COL_BLACK);
+    gfx->setCursor(8, 44);
+    gfx->print("http://" + ipStr);
+
+    gfx->setTextColor(COL_GRAY, COL_BLACK);
+    gfx->setCursor(4, 60);
+    gfx->printf("Free FS: %u KB", (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
+
+    uiDrawFooter("Hold C: Stop & Exit");
+
+    uint32_t lastRefresh = 0;
+    while (true) {
+        if (apMode) s_dns.processNextRequest();
+        s_server.handleClient();
+
+        if (millis() - lastRefresh > 2000) {
+            lastRefresh = millis();
+            uiDrawHeader(apMode ? "OTA: AP Mode" : "OTA: Wi-Fi");
+            gfx->fillRect(4, 60, 152, 9, COL_BLACK);
+            gfx->setTextColor(COL_GRAY, COL_BLACK);
+            gfx->setCursor(4, 60);
+            gfx->printf("Free FS: %u KB", (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_C_LONG || ev == BTN_C_SHORT) {
+            break;
+        }
+        delay(5);
+    }
+
+    s_server.stop();
+    if (apMode) {
+        s_dns.stop();
+        WiFi.softAPdisconnect(true);
+    }
+    g_sleepInhibit = false;
+    halResetIdleTimer();
+}
+
+void wifiBootPrompt() {
+    if (!cfg.bootWifiAsk || cfg.wifiSsid.length() == 0) return;
+
+    gfx->fillScreen(COL_BLACK);
+    uiDrawHeader("Saved Wi-Fi");
+    gfx->setTextSize(1);
+    gfx->setTextColor(COL_WHITE, COL_BLACK);
+    gfx->setCursor(6, 18);
+    gfx->print("Connect saved Wi-Fi?");
+    gfx->setTextColor(themeAccent(), COL_BLACK);
+    gfx->setCursor(6, 31);
+    String s = cfg.wifiSsid;
+    if (s.length() > 24) s = s.substring(0, 24);
+    gfx->print(s);
+
+    gfx->setTextColor(COL_GRAY, COL_BLACK);
+    gfx->setCursor(6, 46);
+    gfx->print("A:Connect  B:Offline");
+    gfx->setCursor(6, 57);
+    gfx->print("C:Change Wi-Fi");
+    uiDrawFooter("Auto-skip in 8s...");
+
+    uint32_t start = millis();
+    while (millis() - start < 8000) {
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_A_SHORT) {
+            if (connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
+                halBeep(2000, 35);
+                uiDrawMessage("Wi-Fi", "Connected!", WiFi.localIP().toString().c_str(), COL_GREEN);
+                delay(900);
+            } else {
+                uiDrawMessage("Wi-Fi", "Failed to connect", "Continuing offline", COL_RED);
+                delay(1000);
+            }
+            return;
+        } else if (ev == BTN_B_SHORT) {
+            return;
+        } else if (ev == BTN_C_SHORT) {
+            scanAndPickWifi();
+            return;
+        }
+        delay(15);
+    }
+}
+
+void appOtaRun() {
+    const char* items[4] = {
+        "Connect My Wi-Fi",
+        "Start AP Mode",
+        "Change Wi-Fi / Pass",
+        "Back to Menu"
+    };
+    int sel = 0;
+    bool redraw = true;
+
+    while (true) {
+        if (redraw) {
+            redraw = false;
+            gfx->fillScreen(COL_BLACK);
+            uiDrawHeader("OTA Uploader");
+            for (int i = 0; i < 4; i++) {
+                int y = BODY_Y + 4 + i * 13;
+                bool act = (i == sel);
+                uint16_t bg = act ? themeAccent() : COL_BLACK;
+                uint16_t fg = act ? COL_BLACK : COL_WHITE;
+                gfx->fillRoundRect(4, y, SCREEN_W - 8, 11, 2, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(8, y + 2);
+                gfx->print(items[i]);
+            }
+            uiDrawFooter("A:Select B:Dn C:Back");
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) {
+            sel = (sel + 1) % 4;
+            redraw = true;
+        } else if (ev == BTN_C_SHORT) {
+            sel = (sel + 3) % 4;
+            redraw = true;
+        } else if (ev == BTN_C_LONG) {
+            return;
+        } else if (ev == BTN_A_SHORT) {
+            halBeep(1400, 20);
+            if (sel == 0) {
+                if (WiFi.status() == WL_CONNECTED) {
+                    runWebPortal(false);
+                } else if (cfg.wifiSsid.length() > 0 && connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
+                    runWebPortal(false);
+                } else if (scanAndPickWifi()) {
+                    runWebPortal(false);
+                }
+                redraw = true;
+            } else if (sel == 1) {
+                runWebPortal(true);
+                redraw = true;
+            } else if (sel == 2) {
+                if (scanAndPickWifi()) {
+                    runWebPortal(false);
+                }
+                redraw = true;
+            } else {
+                return;
+            }
+        }
+        halCheckIdleAndSleep();
+        delay(15);
+    }
+}
