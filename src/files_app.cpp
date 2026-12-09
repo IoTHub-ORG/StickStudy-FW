@@ -483,6 +483,7 @@ static std::vector<FileEntry> loadAllFiles() {
                 fe.path = String(f.path());
                 if (!fe.path.startsWith("/")) fe.path = String(dirPath) + "/" + fe.path;
                 fe.path.replace("//", "/");
+                if (fe.path == "/routine.txt") { f = dir.openNextFile(); continue; }
                 int slash = fe.path.lastIndexOf('/');
                 fe.name = (slash >= 0) ? fe.path.substring(slash + 1) : fe.path;
                 fe.size = f.size();
