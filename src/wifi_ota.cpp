@@ -1,4 +1,5 @@
 #include "wifi_ota.h"
+#include "routine_app.h"
 #include "hal.h"
 #include "ui.h"
 #include <WiFi.h>
@@ -12,9 +13,6 @@ static String s_uploadPath;
 static bool s_routesReady = false;
 static bool s_uploadErr = false;
 
-// Dark-mode mobile-first WebUI stored in Flash (PROGMEM)
-// Includes: Notes editor, Color Image -> Baseline JPEG converter (160x82 or Wide Diagram Pan/Scroll),
-// and Client-side PDF -> Text or Diagram JPEG converter!
 static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
@@ -32,11 +30,12 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   h2{font-size:.95rem;margin:0 0 8px;color:var(--acc);}
   label{display:block;font-size:.8rem;color:var(--mut);margin:6px 0 3px;}
   input,textarea,select,button{width:100%;padding:9px 10px;border-radius:7px;border:1px solid var(--border);background:#0d131a;color:var(--txt);font-size:.9rem;}
-  textarea{min-height:95px;resize:vertical;font-family:monospace;}
+  textarea{min-height:90px;resize:vertical;font-family:monospace;}
   button{background:var(--acc);color:#000;font-weight:700;border:none;margin-top:8px;cursor:pointer;}
   button.sec{background:#1f2a38;color:var(--txt);border:1px solid var(--border);}
   button.del{background:#3a1619;color:#ff8b8b;padding:5px 8px;width:auto;margin:0;font-size:.75rem;}
   button.pin{background:#2d2612;color:#ffd54f;padding:5px 8px;width:auto;margin:0 4px 0 0;font-size:.75rem;}
+  button.chk{background:#132f1e;color:#4ae17a;padding:5px 8px;width:auto;margin:0 4px 0 0;font-size:.75rem;}
   .row{display:flex;gap:8px;align-items:center;}
   .row>*{flex:1;}
   .bar{height:8px;background:#1f2a38;border-radius:4px;overflow:hidden;margin:6px 0;}
@@ -44,6 +43,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   .file-item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:.85rem;gap:6px;}
   .file-item:last-child{border-bottom:none;}
   .fname{word-break:break-all;flex:1;}
+  .done{text-decoration:line-through;color:var(--mut);}
   .fsize{font-size:.72rem;color:var(--mut);}
   #status{font-size:.82rem;padding:8px;border-radius:6px;margin-bottom:10px;display:none;}
   .ok{background:#122b1a;color:var(--ok);border:1px solid #235332;}
@@ -53,7 +53,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 </style>
 </head>
 <body>
-<h1>StickStudy OTA <span class="badge" id="bat">--%</span></h1>
+<h1>StickStudy v2 <span class="badge" id="bat">--%</span></h1>
 <div id="status"></div>
 
 <div class="card">
@@ -65,7 +65,20 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class="card">
-  <h2>1. Quick Text / Formula Note</h2>
+  <h2>1. Daily Routine & Schedule</h2>
+  <div class="row">
+    <input id="rtTime" type="time" value="06:30" style="max-width:125px;">
+    <input id="rtDesc" placeholder="e.g. Revise Trig Identities & PYQs">
+  </div>
+  <div class="row">
+    <button onclick="addTask()">Add Task</button>
+    <button class="sec" onclick="resetTasks()">Uncheck All</button>
+  </div>
+  <div id="rtList" style="margin-top:8px;">Loading routine...</div>
+</div>
+
+<div class="card">
+  <h2>2. Quick Text / Formula Note</h2>
   <div class="row">
     <input id="noteName" placeholder="trig_identities.txt">
     <select id="notePin" style="max-width:140px;">
@@ -78,7 +91,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class="card">
-  <h2>2. Color Image / Wide Diagram (.jpg)</h2>
+  <h2>3. Color Image / Wide Diagram (.jpg)</h2>
   <input type="file" id="imgFile" accept="image/*" onchange="previewImg()">
   <div class="row">
     <div>
@@ -89,7 +102,6 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
         <option value="320x164">Medium (320x164 - 2x Zoom)</option>
         <option value="160x82">Fit Screen Only (160x82)</option>
       </select>
-
     </div>
     <div>
       <label>JPEG Quality</label>
@@ -109,19 +121,18 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   </div>
   <canvas id="imgCanvas" width="160" height="82" style="display:none;"></canvas>
   <button onclick="uploadImage()">Convert & Upload Baseline JPG</button>
-  <div class="hint">Auto-converts any phone photo/PNG/WEBP into a baseline 24-bit JPEG readable by the ESP32.</div>
 </div>
 
 <div class="card">
-  <h2>3. PDF / Document Importer</h2>
+  <h2>4. PDF / Document Importer</h2>
   <input type="file" id="docFile" accept=".pdf,.txt,.md,.csv">
   <div class="row">
     <div>
       <label>PDF Conversion Mode</label>
       <select id="pdfMode">
         <option value="txt">Extract Text (.txt Reader)</option>
-        <option value="img160">Render Pages as JPG (160x82)</option>
-        <option value="img320">Render Pages as Wide JPG (320x160)</option>
+        <option value="img160">Render Pages as JPG (320x164)</option>
+        <option value="img320">Render Pages as HD JPG (640x328)</option>
       </select>
     </div>
     <div>
@@ -130,11 +141,10 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
     </div>
   </div>
   <button onclick="importDocument()">Convert & Upload Document</button>
-  <div class="hint">PDFs are converted directly inside your phone's browser before sending to the ESP32. (For PDF conversion, keep mobile data on or connect StickC to your Wi-Fi.)</div>
 </div>
 
 <div class="card">
-  <h2>4. Saved Files on Device</h2>
+  <h2>5. Saved Files on Device</h2>
   <div id="fileList">Loading files...</div>
   <button class="sec" onclick="loadFiles()">Refresh List</button>
 </div>
@@ -145,7 +155,7 @@ function toast(msg, isErr){
   el.textContent = msg;
   el.className = isErr ? 'err' : 'ok';
   el.style.display = 'block';
-  setTimeout(()=>{ el.style.display='none'; }, 4500);
+  setTimeout(()=>{ el.style.display='none'; }, 4000);
 }
 
 function cleanName(name, ext){
@@ -168,6 +178,48 @@ async function loadStatus(){
   }catch(e){}
 }
 
+async function loadRoutine(){
+  try{
+    const r = await fetch('/api/routine');
+    const arr = await r.json();
+    const box = document.getElementById('rtList');
+    if(!arr.length){ box.innerHTML='<div class="hint">No routine tasks yet. Add your first schedule item above.</div>'; return; }
+    box.innerHTML = arr.map((t, i) => `
+      <div class="file-item">
+        <div class="fname ${t.done ? 'done' : ''}"><b>${t.time}</b> — ${t.desc}</div>
+        <button class="chk" onclick="toggleTask(${i})">${t.done ? 'Undo' : 'Tick'}</button>
+        <button class="del" onclick="delTask(${i})">Del</button>
+      </div>`).join('');
+  }catch(e){}
+}
+
+async function addTask(){
+  const time = document.getElementById('rtTime').value || '07:00';
+  const desc = document.getElementById('rtDesc').value.trim();
+  if(!desc){ toast('Enter a task description', true); return; }
+  await fetch('/api/routine?action=add&time=' + encodeURIComponent(time) + '&desc=' + encodeURIComponent(desc), {method:'POST'});
+  document.getElementById('rtDesc').value = '';
+  toast('Task added to Routine');
+  loadRoutine();
+}
+
+async function toggleTask(idx){
+  await fetch('/api/routine?action=toggle&idx=' + idx, {method:'POST'});
+  loadRoutine();
+}
+
+async function delTask(idx){
+  await fetch('/api/routine?action=delete&idx=' + idx, {method:'POST'});
+  toast('Task removed');
+  loadRoutine();
+}
+
+async function resetTasks(){
+  await fetch('/api/routine?action=reset', {method:'POST'});
+  toast('All checkboxes cleared for new day');
+  loadRoutine();
+}
+
 async function loadFiles(){
   try{
     const r = await fetch('/api/files');
@@ -183,10 +235,7 @@ async function loadFiles(){
   }catch(e){ toast('Failed to load files', true); }
 }
 
-async function togglePin(p){
-  await fetch('/api/pin?path=' + p, {method:'POST'});
-  loadFiles();
-}
+async function togglePin(p){ await fetch('/api/pin?path=' + p, {method:'POST'}); loadFiles(); }
 
 async function delFile(p){
   if(!confirm('Delete ' + decodeURIComponent(p) + '?')) return;
@@ -227,10 +276,7 @@ function previewImg(){
   const reader = new FileReader();
   reader.onload = ev => {
     const im = new Image();
-    im.onload = () => {
-      loadedImg = im;
-      renderImgCanvas();
-    };
+    im.onload = () => { loadedImg = im; renderImgCanvas(); };
     im.src = ev.target.result;
   };
   reader.readAsDataURL(f);
@@ -277,7 +323,7 @@ function loadPdfJs(){
         'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
       res(window.pdfjsLib);
     };
-    s.onerror = () => rej(new Error('PDF engine needs internet in browser (switch to Wi-Fi mode or paste text in box 1).'));
+    s.onerror = () => rej(new Error('PDF engine needs internet (use Wi-Fi mode or paste text in box 2).'));
     document.head.appendChild(s);
   });
 }
@@ -314,7 +360,6 @@ async function importDocument(){
         fullText += '--- Page ' + p + ' ---\n';
         fullText += content.items.map(it => it.str).join(' ') + '\n\n';
       }
-
       const fname = cleanName(base, '.txt');
       await uploadBlob(fname, new Blob([fullText], {type:'text/plain'}), false);
       toast('Extracted ' + maxP + ' pages -> ' + fname);
@@ -322,8 +367,6 @@ async function importDocument(){
       const tw = (mode === 'img320') ? 640 : 320;
       const th = (mode === 'img320') ? 328 : 164;
       const cv = document.createElement('canvas');
-
-
       cv.width = tw; cv.height = th;
       const ctx = cv.getContext('2d');
       for(let p=1; p<=maxP; p++){
@@ -342,13 +385,14 @@ async function importDocument(){
         const fname = cleanName(base + '_p' + p, '.jpg');
         await uploadBlob(fname, blob, false);
       }
-      toast('Uploaded ' + maxP + ' PDF page images!');
+      toast('Uploaded ' + maxP + ' HD PDF pages!');
     }
     loadFiles(); loadStatus();
   }catch(e){ toast(e.message, true); }
 }
 
 loadStatus();
+loadRoutine();
 loadFiles();
 </script>
 </body>
@@ -385,6 +429,53 @@ static void setupWebRoutes() {
         s_server.send(200, "application/json", buf);
     });
 
+    s_server.on("/api/routine", HTTP_GET, []() {
+        auto list = routineLoad();
+        String json = "[";
+        for (size_t i = 0; i < list.size(); i++) {
+            if (i > 0) json += ",";
+            json += "{\"done\":" + String(list[i].done ? "true" : "false") +
+                    ",\"time\":\"" + jsonEscape(list[i].timeStr) +
+                    "\",\"desc\":\"" + jsonEscape(list[i].desc) + "\"}";
+        }
+        json += "]";
+        s_server.send(200, "application/json", json);
+    });
+
+    s_server.on("/api/routine", HTTP_POST, []() {
+        String act = s_server.arg("action");
+        auto list = routineLoad();
+        if (act == "add") {
+            RoutineTask t;
+            t.done = false;
+            t.timeStr = s_server.arg("time");
+            t.desc = s_server.arg("desc");
+            t.timeStr.trim();
+            t.desc.trim();
+            if (t.timeStr.length() == 0) t.timeStr = "07:00";
+            if (t.desc.length() > 0) {
+                list.push_back(t);
+                routineSave(list);
+            }
+        } else if (act == "toggle") {
+            int idx = s_server.arg("idx").toInt();
+            if (idx >= 0 && idx < (int)list.size()) {
+                list[idx].done = !list[idx].done;
+                routineSave(list);
+            }
+        } else if (act == "delete") {
+            int idx = s_server.arg("idx").toInt();
+            if (idx >= 0 && idx < (int)list.size()) {
+                list.erase(list.begin() + idx);
+                routineSave(list);
+            }
+        } else if (act == "reset") {
+            for (auto& t : list) t.done = false;
+            routineSave(list);
+        }
+        s_server.send(200, "text/plain", "OK");
+    });
+
     s_server.on("/api/files", HTTP_GET, []() {
         String json = "[";
         bool first = true;
@@ -397,15 +488,17 @@ static void setupWebRoutes() {
                     String fp = String(f.path());
                     if (!fp.startsWith("/")) fp = String(dirPath) + "/" + fp;
                     fp.replace("//", "/");
-                    String fname = fp;
-                    int slash = fname.lastIndexOf('/');
-                    if (slash >= 0) fname = fname.substring(slash + 1);
-                    if (!first) json += ",";
-                    first = false;
-                    json += "{\"name\":\"" + jsonEscape(fname) +
-                            "\",\"path\":\"" + jsonEscape(fp) +
-                            "\",\"size\":" + String(f.size()) +
-                            ",\"pin\":" + String(pinsIsPinned(fp) ? "true" : "false") + "}";
+                    if (fp != "/routine.txt") {
+                        String fname = fp;
+                        int slash = fname.lastIndexOf('/');
+                        if (slash >= 0) fname = fname.substring(slash + 1);
+                        if (!first) json += ",";
+                        first = false;
+                        json += "{\"name\":\"" + jsonEscape(fname) +
+                                "\",\"path\":\"" + jsonEscape(fp) +
+                                "\",\"size\":" + String(f.size()) +
+                                ",\"pin\":" + String(pinsIsPinned(fp) ? "true" : "false") + "}";
+                    }
                 }
                 f = dir.openNextFile();
             }
@@ -417,9 +510,7 @@ static void setupWebRoutes() {
     });
 
     s_server.on("/api/pin", HTTP_POST, []() {
-        if (s_server.hasArg("path")) {
-            pinsToggle(s_server.arg("path"));
-        }
+        if (s_server.hasArg("path")) pinsToggle(s_server.arg("path"));
         s_server.send(200, "text/plain", "OK");
     });
 
@@ -469,7 +560,6 @@ static void setupWebRoutes() {
         }
     );
 
-    // Captive portal redirect ONLY in AP mode (avoids 0.0.0.0 redirect in STA mode)
     s_server.onNotFound([]() {
         if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
             s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
@@ -481,7 +571,7 @@ static void setupWebRoutes() {
 }
 
 static bool connectToWifi(const String& ssid, const String& pass) {
-    uiDrawMessage("Wi-Fi", ("SSID: " + ssid).c_str(), "Connecting...", themeAccent());
+    uiDrawMessage("Wi-Fi", ("SSID: " + ssid).c_str(), "Connecting...", uiPrimary());
     uiDrawFooter("C:Cancel");
     WiFi.mode(WIFI_STA);
     WiFi.begin(ssid.c_str(), pass.c_str());
@@ -493,18 +583,23 @@ static bool connectToWifi(const String& ssid, const String& pass) {
             WiFi.disconnect(true);
             return false;
         }
-        gfx->fillRect(85, 40, 40, 8, COL_BLACK);
+        gfx->fillRect(85, 40, 40, 8, uiBg());
         gfx->setCursor(85, 40);
-        gfx->setTextColor(COL_GRAY, COL_BLACK);
+        gfx->setTextColor(COL_GRAY, uiBg());
         for (int i = 0; i <= (dots % 3); i++) gfx->print(".");
         dots++;
         delay(250);
     }
-    return (WiFi.status() == WL_CONNECTED);
+    if (WiFi.status() == WL_CONNECTED) {
+        uiDrawMessage("Wi-Fi", "Connected!", "Syncing live RTC time...", COL_GREEN);
+        rtcSyncNTP(3500);
+        return true;
+    }
+    return false;
 }
 
 bool wifiScanAndPick() {
-    uiDrawMessage("Wi-Fi Scan", "Scanning networks...", "Please wait", themeAccent());
+    uiDrawMessage("Wi-Fi Scan", "Scanning networks...", "Please wait", uiPrimary());
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
     delay(100);
@@ -523,14 +618,15 @@ bool wifiScanAndPick() {
     while (true) {
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
             uiDrawHeader("Select Wi-Fi");
             for (int i = 0; i < 5 && (top + i) < n; i++) {
                 int idx = top + i;
                 int y = BODY_Y + 2 + i * 11;
                 bool active = (idx == sel);
-                uint16_t bg = active ? themeAccent() : COL_BLACK;
-                uint16_t fg = active ? COL_BLACK : COL_WHITE;
+                uint16_t bg = active ? uiPrimary() : bgMain;
+                uint16_t fg = active ? uiContrastOn(bg) : uiText();
                 gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                 gfx->setTextColor(fg, bg);
                 gfx->setCursor(4, y + 1);
@@ -593,34 +689,35 @@ static void runWebPortal(bool apMode) {
     s_server.begin();
 
     String ipStr = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+    uint16_t bgMain = uiBg();
 
-    gfx->fillScreen(COL_BLACK);
+    gfx->fillScreen(bgMain);
     uiDrawHeader(apMode ? "OTA: AP Mode" : "OTA: Wi-Fi");
     gfx->setTextSize(1);
     if (apMode) {
-        gfx->setTextColor(themeAccent(), COL_BLACK);
+        gfx->setTextColor(uiPrimary(), bgMain);
         gfx->setCursor(4, 16);
         gfx->print("SSID: StickStudy-AP");
-        gfx->setTextColor(COL_WHITE, COL_BLACK);
+        gfx->setTextColor(uiText(), bgMain);
         gfx->setCursor(4, 27);
         gfx->print("PASS: 12345678");
     } else {
-        gfx->setTextColor(themeAccent(), COL_BLACK);
+        gfx->setTextColor(uiPrimary(), bgMain);
         gfx->setCursor(4, 16);
         String s = "Net: " + cfg.wifiSsid;
         if (s.length() > 25) s = s.substring(0, 25);
         gfx->print(s);
-        gfx->setTextColor(COL_GREEN, COL_BLACK);
+        gfx->setTextColor(COL_GREEN, bgMain);
         gfx->setCursor(4, 27);
         gfx->print("Status: Connected");
     }
 
-    gfx->drawRoundRect(3, 39, SCREEN_W - 6, 18, 3, themeAccent());
-    gfx->setTextColor(COL_YELLOW, COL_BLACK);
+    gfx->drawRoundRect(3, 39, SCREEN_W - 6, 18, 3, uiPrimary());
+    gfx->setTextColor(COL_YELLOW, bgMain);
     gfx->setCursor(8, 44);
     gfx->print("http://" + ipStr);
 
-    gfx->setTextColor(COL_GRAY, COL_BLACK);
+    gfx->setTextColor(COL_GRAY, bgMain);
     gfx->setCursor(4, 60);
     gfx->printf("Free FS: %u KB", (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
 
@@ -634,16 +731,14 @@ static void runWebPortal(bool apMode) {
         if (millis() - lastRefresh > 2000) {
             lastRefresh = millis();
             uiDrawHeader(apMode ? "OTA: AP Mode" : "OTA: Wi-Fi");
-            gfx->fillRect(4, 60, 152, 9, COL_BLACK);
-            gfx->setTextColor(COL_GRAY, COL_BLACK);
+            gfx->fillRect(4, 60, 152, 9, bgMain);
+            gfx->setTextColor(COL_GRAY, bgMain);
             gfx->setCursor(4, 60);
             gfx->printf("Free FS: %u KB", (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
         }
 
         BtnEvent ev = halPollButtons();
-        if (ev == BTN_C_LONG) {
-            break;
-        }
+        if (ev == BTN_C_LONG) break;
         delay(5);
     }
 
@@ -659,19 +754,20 @@ static void runWebPortal(bool apMode) {
 void wifiBootPrompt() {
     if (!cfg.bootWifiAsk || cfg.wifiSsid.length() == 0) return;
 
-    gfx->fillScreen(COL_BLACK);
+    uint16_t bgMain = uiBg();
+    gfx->fillScreen(bgMain);
     uiDrawHeader("Saved Wi-Fi");
     gfx->setTextSize(1);
-    gfx->setTextColor(COL_WHITE, COL_BLACK);
+    gfx->setTextColor(uiText(), bgMain);
     gfx->setCursor(6, 18);
     gfx->print("Connect saved Wi-Fi?");
-    gfx->setTextColor(themeAccent(), COL_BLACK);
+    gfx->setTextColor(uiPrimary(), bgMain);
     gfx->setCursor(6, 31);
     String s = cfg.wifiSsid;
     if (s.length() > 24) s = s.substring(0, 24);
     gfx->print(s);
 
-    gfx->setTextColor(COL_GRAY, COL_BLACK);
+    gfx->setTextColor(COL_GRAY, bgMain);
     gfx->setCursor(6, 46);
     gfx->print("A:Connect  B:Offline");
     gfx->setCursor(6, 57);
@@ -684,7 +780,7 @@ void wifiBootPrompt() {
         if (ev == BTN_A_SHORT) {
             if (connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
                 halBeep(2000, 35);
-                uiDrawMessage("Wi-Fi", "Connected!", WiFi.localIP().toString().c_str(), COL_GREEN);
+                uiDrawMessage("Wi-Fi", "Connected & Synced!", WiFi.localIP().toString().c_str(), COL_GREEN);
                 delay(900);
             } else {
                 uiDrawMessage("Wi-Fi", "Failed to connect", "Continuing offline", COL_RED);
@@ -719,13 +815,14 @@ void appOtaRun() {
 
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
             uiDrawHeader("OTA Uploader");
             for (int i = 0; i < count; i++) {
                 int y = BODY_Y + 2 + i * 11;
                 bool act = (i == sel);
-                uint16_t bg = act ? themeAccent() : COL_BLACK;
-                uint16_t fg = act ? COL_BLACK : COL_WHITE;
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
                 gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                 gfx->setTextColor(fg, bg);
                 gfx->setCursor(6, y + 1);
@@ -776,4 +873,3 @@ void appOtaRun() {
         delay(15);
     }
 }
-
