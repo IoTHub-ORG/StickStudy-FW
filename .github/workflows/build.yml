@@ -1,0 +1,64 @@
+name: Build StickStudy FW
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-
+
+      - name: Install PlatformIO & esptool
+        run: pip install -U platformio esptool
+
+      - name: Compile firmware
+        run: pio run -e m5stack-cplus2
+
+      - name: Prepare Release Binaries
+        run: |
+          mkdir -p release_bins
+          cp .pio/build/m5stack-cplus2/firmware.bin release_bins/StickStudy-m5stack-cplus2-M5Launcher.bin
+          BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name "boot_app0.bin" | head -n 1)
+          if [ -n "$BOOT_APP0" ] && [ -f .pio/build/m5stack-cplus2/bootloader.bin ] && [ -f .pio/build/m5stack-cplus2/partitions.bin ]; then
+            esptool.py --chip esp32 merge_bin -o release_bins/StickStudy-m5stack-cplus2-FullFlash-0x0.bin \
+              --flash_mode dio --flash_freq 80m --flash_size 8MB \
+              0x1000 .pio/build/m5stack-cplus2/bootloader.bin \
+              0x8000 .pio/build/m5stack-cplus2/partitions.bin \
+              0xe000 "$BOOT_APP0" \
+              0x10000 .pio/build/m5stack-cplus2/firmware.bin
+          fi
+          ls -lh release_bins/
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: StickStudy FW Latest Build
+          body: |
+            ### Flash Instructions
+            - **Using M5Launcher (WUI / SD):** Download `StickStudy-m5stack-cplus2-M5Launcher.bin` and install via M5Launcher.
+            - **Standalone USB Flash (0x0):** Download `StickStudy-m5stack-cplus2-FullFlash-0x0.bin` and flash at offset `0x0`.
+          files: release_bins/*.bin
+          make_latest: true
