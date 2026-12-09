@@ -9,6 +9,8 @@ static WebServer s_server(80);
 static DNSServer s_dns;
 static File s_uploadFile;
 static String s_uploadPath;
+static bool s_routesReady = false;
+static bool s_uploadErr = false;
 
 // Dark-mode mobile-first WebUI stored in Flash (PROGMEM)
 // Includes: Notes editor, Color Image -> Baseline JPEG converter (160x82 or Wide Diagram Pan/Scroll),
