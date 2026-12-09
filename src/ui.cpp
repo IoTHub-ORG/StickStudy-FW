@@ -13,7 +13,6 @@ void uiDrawHeader(const char* title) {
     if (t.length() > 16) t = t.substring(0, 16);
     gfx->print(t);
 
-    // Wi-Fi badge
     int16_t rx = SCREEN_W - 24;
     if (WiFi.status() == WL_CONNECTED || WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
         gfx->setTextColor(COL_GREEN, themeAccentDim());
@@ -21,7 +20,6 @@ void uiDrawHeader(const char* title) {
         gfx->print(WiFi.getMode() == WIFI_AP ? "AP" : "WF");
     }
 
-    // Battery icon + percentage bar
     uint8_t pct = halGetBatteryPercent();
     uint16_t bCol = (pct > 35) ? COL_GREEN : (pct > 15 ? COL_YELLOW : COL_RED);
     gfx->drawRect(rx, 2, 18, 7, COL_WHITE);
@@ -77,21 +75,19 @@ bool uiConfirmDialog(const char* title, const char* question) {
 }
 
 void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
-    // Crisp 24x24 vector icons sized specifically for 160x82
+    // Strictly bounded 24x24 vector icons (x..x+23, y..y+23)
     switch (app) {
         case APP_OTA:
-            // Wi-Fi arcs + upload arrow
-            gfx->drawCircle(x + 12, y + 18, 12, c);
-            gfx->drawCircle(x + 12, y + 18, 8, c);
-            gfx->fillRect(x, y + 15, 25, 16, COL_CARD);
-            gfx->fillCircle(x + 12, y + 18, 2, c);
-            gfx->drawFastVLine(x + 12, y + 10, 6, COL_WHITE);
-            gfx->drawLine(x + 9, y + 13, x + 12, y + 10, COL_WHITE);
-            gfx->drawLine(x + 15, y + 13, x + 12, y + 10, COL_WHITE);
+            gfx->drawCircle(x + 12, y + 19, 9, c);
+            gfx->drawCircle(x + 12, y + 19, 5, c);
+            gfx->fillRect(x + 2, y + 17, 21, 7, COL_CARD);
+            gfx->fillCircle(x + 12, y + 20, 2, c);
+            gfx->drawFastVLine(x + 12, y + 2, 7, COL_WHITE);
+            gfx->drawLine(x + 9, y + 5, x + 12, y + 2, COL_WHITE);
+            gfx->drawLine(x + 15, y + 5, x + 12, y + 2, COL_WHITE);
             break;
 
         case APP_FILES:
-            // Folder icon
             gfx->drawRoundRect(x + 2, y + 6, 20, 15, 2, c);
             gfx->fillRect(x + 3, y + 4, 8, 3, c);
             gfx->drawFastHLine(x + 5, y + 11, 14, COL_WHITE);
@@ -99,7 +95,6 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
             break;
 
         case APP_CALC:
-            // Calculator body + screen + buttons
             gfx->drawRoundRect(x + 4, y + 2, 16, 20, 2, c);
             gfx->fillRect(x + 6, y + 4, 12, 5, themeAccentDim());
             for (int r = 0; r < 3; r++) {
@@ -110,7 +105,6 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
             break;
 
         case APP_POMODORO:
-            // Stopwatch / Pomodoro clock
             gfx->drawCircle(x + 12, y + 13, 9, c);
             gfx->fillRect(x + 9, y + 2, 6, 2, c);
             gfx->drawFastVLine(x + 12, y + 7, 6, COL_WHITE);
@@ -118,7 +112,6 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
             break;
 
         case APP_SETTINGS:
-            // Gear icon
             gfx->drawCircle(x + 12, y + 12, 7, c);
             gfx->drawCircle(x + 12, y + 12, 3, COL_WHITE);
             gfx->fillRect(x + 11, y + 2, 2, 3, c);
@@ -132,23 +125,21 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
     }
 }
 
-// Bruce / Launcher style 3-button Grid Keyboard (compact 160x82)
 bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
     static const char* PAGE_LOWER[4] = {
         "1234567890",
         "qwertyuiop",
         "asdfghjkl-",
-        "zxcvbnm._@"
+        "zxcvbnm._ "
     };
     static const char* PAGE_UPPER[4] = {
-        "!#$%&*?+=#",
+        "!@#$%&*?+=",
         "QWERTYUIOP",
         "ASDFGHJKL_",
-        "ZXCVBNM,/:"
+        "ZXCVBNM,/ "
     };
 
     bool upper = false;
-    // Indices 0..3 = top action bar [OK, Aa, <, EX], 4..43 = 4x10 keys
     int cursor = 4;
     bool redraw = true;
 
@@ -156,7 +147,7 @@ bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
         if (redraw) {
             redraw = false;
             gfx->fillScreen(COL_BLACK);
-            // Input preview bar (y: 0..13)
+
             gfx->fillRect(0, 0, SCREEN_W, 13, COL_CARD);
             gfx->drawFastHLine(0, 13, SCREEN_W, themeAccent());
             gfx->setTextSize(1);
@@ -175,7 +166,6 @@ bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
             gfx->print(disp);
             gfx->print("_");
 
-            // Action row (y: 15..27): [OK] [Aa] [DEL] [EX]
             const char* acts[4] = { "OK", upper ? "abc" : "ABC", "DEL", "EX" };
             for (int a = 0; a < 4; a++) {
                 int ax = 2 + a * 39;
@@ -184,11 +174,11 @@ bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
                 uint16_t fg = sel ? COL_BLACK : COL_WHITE;
                 gfx->fillRoundRect(ax, 15, 36, 11, 2, bg);
                 gfx->setTextColor(fg, bg);
-                gfx->setCursor(ax + 9, 17);
+                int tx = ax + (36 - (int)strlen(acts[a]) * 6) / 2;
+                gfx->setCursor(tx, 17);
                 gfx->print(acts[a]);
             }
 
-            // 4x10 character grid (y: 29..80)
             const char** page = upper ? PAGE_UPPER : PAGE_LOWER;
             for (int r = 0; r < 4; r++) {
                 for (int c = 0; c < 10; c++) {
@@ -201,8 +191,15 @@ bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
                     gfx->fillRect(kx + 1, ky, 14, 11, bg);
                     if (!sel) gfx->drawRect(kx + 1, ky, 14, 11, COL_DARKGRAY);
                     gfx->setTextColor(fg, bg);
-                    gfx->setCursor(kx + 5, ky + 2);
-                    gfx->print(page[r][c]);
+                    char ch = page[r][c];
+                    if (ch == ' ') {
+                        gfx->drawFastHLine(kx + 4, ky + 8, 8, fg);
+                        gfx->drawFastVLine(kx + 4, ky + 6, 3, fg);
+                        gfx->drawFastVLine(kx + 11, ky + 6, 3, fg);
+                    } else {
+                        gfx->setCursor(kx + 5, ky + 2);
+                        gfx->print(ch);
+                    }
                 }
             }
         }
@@ -225,13 +222,13 @@ bool uiKeyboardInput(const char* title, String& outText, bool maskChars) {
         } else if (ev == BTN_A_SHORT) {
             halBeep(1200, 15);
             if (cursor == 0) {
-                return true; // OK
+                return true;
             } else if (cursor == 1) {
                 upper = !upper;
             } else if (cursor == 2) {
                 if (outText.length() > 0) outText.remove(outText.length() - 1);
             } else if (cursor == 3) {
-                return false; // EX
+                return false;
             } else {
                 int k = cursor - 4;
                 int r = k / 10;
