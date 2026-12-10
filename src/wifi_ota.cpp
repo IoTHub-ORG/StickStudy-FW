@@ -65,6 +65,22 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class="card">
+
+
+<div class="card">
+  <h2>0. AI Tutor Key (Groq Free API)</h2>
+  <div class="row">
+    <input id="aiKey" type="password" placeholder="Paste gsk_... key here">
+    <select id="aiMod" style="max-width:170px;">
+      <option value="openai/gpt-oss-20b">gpt-oss-20b (Fast)</option>
+      <option value="openai/gpt-oss-120b">gpt-oss-120b (Deep)</option>
+    </select>
+  </div>
+  <button onclick="saveAi()">Save AI Key to Device</button>
+  <div class="hint" id="aiState">Stored privately in device NVS (never in GitHub).</div>
+</div>
+
+
   <h2>1. Daily Routine & Schedule</h2>
   <div class="row">
     <input id="rtTime" type="time" value="06:30" style="max-width:125px;">
@@ -157,6 +173,17 @@ function toast(msg, isErr){
   el.style.display = 'block';
   setTimeout(()=>{ el.style.display='none'; }, 4000);
 }
+
+async function saveAi(){
+  const key = document.getElementById('aiKey').value.trim();
+  const mod = document.getElementById('aiMod').value;
+  if(!key.startsWith('gsk_')){ toast('Key must start with gsk_', true); return; }
+  await fetch('/api/ai?key=' + encodeURIComponent(key) + '&model=' + encodeURIComponent(mod), {method:'POST'});
+  document.getElementById('aiKey').value = '';
+  document.getElementById('aiState').textContent = 'Saved! Active model: ' + mod;
+  toast('Groq AI Key saved to StickC');
+}
+
 
 function cleanName(name, ext){
   let base = (name||'file').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -415,6 +442,12 @@ static void setupWebRoutes() {
 
     s_server.on("/", HTTP_GET, []() {
         s_server.send_P(200, "text/html", WEBUI_HTML);
+    });
+    s_server.on("/api/ai", HTTP_POST, []() {
+        if (s_server.hasArg("key")) {
+            settingsSaveAi(s_server.arg("key"), s_server.arg("model"));
+        }
+        s_server.send(200, "text/plain", "OK");
     });
 
     s_server.on("/api/status", HTTP_GET, []() {
