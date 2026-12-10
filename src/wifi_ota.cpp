@@ -5,6 +5,8 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
 
 static WebServer s_server(80);
 static DNSServer s_dns;
@@ -64,9 +66,8 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   <div class="bar"><div id="fsBar"></div></div>
 </div>
 
-
 <div class="card">
-  <h2>0. AI Tutor Key (Groq Free API)</h2>
+  <h2>0. AI Key &amp; GitHub Auto-Update URL</h2>
   <div class="row">
     <input id="aiKey" type="password" placeholder="Paste gsk_... key here">
     <select id="aiMod" style="max-width:170px;">
@@ -76,10 +77,13 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   </div>
   <button onclick="saveAi()">Save AI Key to Device</button>
   <div class="hint" id="aiState">Stored privately in device NVS (never in GitHub).</div>
+  <label style="margin-top:8px;">GitHub Latest Release .bin URL</label>
+  <input id="otaUrl" placeholder="https://github.com/USER/REPO/releases/latest/download/StickStudy-m5stack-cplus2-M5Launcher.bin">
+  <button class="sec" onclick="saveOtaUrl()">Save GitHub Update URL</button>
 </div>
 
-
-  <h2>1. Daily Routine & Schedule</h2>
+<div class="card">
+  <h2>1. Daily Routine &amp; Schedule</h2>
   <div class="row">
     <input id="rtTime" type="time" value="06:30" style="max-width:125px;">
     <input id="rtDesc" placeholder="e.g. Revise Trig Identities & PYQs">
@@ -134,7 +138,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
     </select>
   </div>
   <canvas id="imgCanvas" width="160" height="82" style="display:none;"></canvas>
-  <button onclick="uploadImage()">Convert & Upload Baseline JPG</button>
+  <button onclick="uploadImage()">Convert &amp; Upload Baseline JPG</button>
 </div>
 
 <div class="card">
@@ -154,7 +158,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
       <input id="pdfMax" type="number" value="5" min="1" max="20">
     </div>
   </div>
-  <button onclick="importDocument()">Convert & Upload Document</button>
+  <button onclick="importDocument()">Convert &amp; Upload Document</button>
 </div>
 
 <div class="card">
@@ -182,6 +186,12 @@ async function saveAi(){
   toast('Groq AI Key saved to StickC');
 }
 
+async function saveOtaUrl(){
+  const u = document.getElementById('otaUrl').value.trim();
+  if(!u.startsWith('http')){ toast('Enter valid https:// URL', true); return; }
+  await fetch('/api/otaurl?url=' + encodeURIComponent(u), {method:'POST'});
+  toast('GitHub OTA URL saved!');
+}
 
 function cleanName(name, ext){
   let base = (name||'file').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -200,6 +210,9 @@ async function loadStatus(){
     const pct = d.total ? Math.min(100, (d.used*100/d.total)).toFixed(1) : 0;
     document.getElementById('fsText').textContent = usedKB + ' / ' + totKB + ' KB (' + pct + '%)';
     document.getElementById('fsBar').style.width = pct + '%';
+    if(d.otaUrl && !document.getElementById('otaUrl').value){
+      document.getElementById('otaUrl').value = d.otaUrl;
+    }
   }catch(e){}
 }
 
@@ -211,7 +224,7 @@ async function loadRoutine(){
     if(!arr.length){ box.innerHTML='<div class="hint">No routine tasks yet. Add your first schedule item above.</div>'; return; }
     box.innerHTML = arr.map((t, i) => `
       <div class="file-item">
-        <div class="fname ${t.done ? 'done' : ''}"><b>${t.time}</b> — ${t.desc}</div>
+        <div class="fname ${t.done ? 'done' : ''}"><b>${t.time}</b> &mdash; ${t.desc}</div>
         <button class="chk" onclick="toggleTask(${i})">${t.done ? 'Undo' : 'Tick'}</button>
         <button class="del" onclick="delTask(${i})">Del</button>
       </div>`).join('');
@@ -434,6 +447,157 @@ static String jsonEscape(const String& s) {
     return out;
 }
 
+// =============================================================================
+// Fetch ETag + Content-Length signature of the latest GitHub .bin release
+// =============================================================================
+static String fetchRemoteReleaseSig(const String& url) {
+    if (WiFi.status() != WL_CONNECTED || !url.startsWith("http")) return "";
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(12);
+
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(12000);
+    const char* hdrKeys[] = { "ETag", "Last-Modified", "Content-Length" };
+    http.collectHeaders(hdrKeys, 3);
+
+    if (!http.begin(client, url)) return "";
+    int code = http.sendRequest("HEAD");
+    String sig = "";
+    if (code == 200) {
+        String etag = http.header("ETag");
+        String lmod = http.header("Last-Modified");
+        String clen = http.header("Content-Length");
+        etag.replace("\"", "");
+        sig = etag + "|" + lmod + "|" + clen;
+    }
+    http.end();
+    return sig;
+}
+
+// =============================================================================
+// Direct GitHub Releases Flasher (overwrites inactive OTA slot, 0 KB LittleFS)
+// =============================================================================
+static void runGithubOtaUpdate(bool wipeStudyFiles) {
+    if (cfg.otaUrl.length() < 12 || !cfg.otaUrl.startsWith("http")) {
+        uiDrawMessage("FW Update", "Set GitHub .bin URL", "in OTA WebUI first!", COL_YELLOW);
+        delay(1600);
+        return;
+    }
+
+    if (WiFi.status() != WL_CONNECTED) {
+        if (cfg.wifiSsid.length() > 0) {
+            uiDrawMessage("FW Update", "Connecting Wi-Fi...", cfg.wifiSsid.c_str(), uiPrimary());
+            WiFi.mode(WIFI_STA);
+            WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
+            uint32_t st = millis();
+            while (WiFi.status() != WL_CONNECTED && (millis() - st) < 12000) {
+                if (halPollButtons() == BTN_C_SHORT) { WiFi.disconnect(true); return; }
+                delay(150);
+            }
+        }
+        if (WiFi.status() != WL_CONNECTED && !wifiScanAndPick()) {
+            return;
+        }
+    }
+
+    g_sleepInhibit = true;
+    String newSig = fetchRemoteReleaseSig(cfg.otaUrl);
+
+    uint16_t bgMain = uiBg();
+    uint16_t prim = uiPrimary();
+
+    gfx->fillScreen(bgMain);
+    uiDrawHeader("GitHub OTA");
+    gfx->setTextSize(1);
+    gfx->setTextColor(uiText(), bgMain);
+    gfx->setCursor(6, 18);
+    gfx->print("Fetching latest .bin...");
+    gfx->setTextColor(COL_GRAY, bgMain);
+    gfx->setCursor(6, 30);
+    gfx->print("Do NOT power off!");
+    gfx->drawRect(6, 46, 148, 12, uiSecondary());
+
+    // Remove temporary voice recording before flashing
+    if (LittleFS.exists("/rec.wav")) LittleFS.remove("/rec.wav");
+
+    int lastPct = -1;
+    httpUpdate.onProgress([&](int cur, int total) {
+        if (total <= 0) return;
+        int pct = (cur * 100) / total;
+        if (pct == lastPct) return;
+        lastPct = pct;
+        int barW = (pct * 144) / 100;
+        if (barW > 144) barW = 144;
+        gfx->fillRect(8, 48, barW, 8, prim);
+        gfx->setTextColor(uiText(), bgMain);
+        gfx->setCursor(6, 63);
+        gfx->printf("Flashing: %3d%% (%uKB)  ", pct, (unsigned)(cur / 1024));
+    });
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(30);
+    httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    httpUpdate.rebootOnUpdate(false);
+
+    t_httpUpdate_return ret = httpUpdate.update(client, cfg.otaUrl);
+
+    if (ret == HTTP_UPDATE_OK) {
+        if (newSig.length() > 2) {
+            settingsSaveOtaSig(newSig);
+        }
+        if (wipeStudyFiles) {
+            uiDrawMessage("Clean Wipe", "Erasing old files...", "Keeping Wi-Fi & Keys", COL_YELLOW);
+            LittleFS.format();
+            LittleFS.begin(true);
+            LittleFS.mkdir("/formulas");
+        }
+        halBeep(2000, 60);
+        uiDrawMessage("Update Done!", "Old FW overwritten.", "Rebooting now...", COL_GREEN);
+        delay(1200);
+        ESP.restart();
+    } else {
+        halBeep(400, 120);
+        String err = httpUpdate.getLastErrorString();
+        if (err.length() > 24) err = err.substring(0, 24);
+        uiDrawMessage("OTA Failed", err.c_str(), "Check URL / Partitions", COL_RED);
+        delay(2200);
+    }
+    g_sleepInhibit = false;
+    halResetIdleTimer();
+}
+
+// =============================================================================
+// Auto-Check GitHub Release on Wi-Fi Connect (installs automatically if newer)
+// =============================================================================
+static void autoCheckGithubRelease() {
+    if (!cfg.autoOtaUpdate || cfg.otaUrl.length() < 12) return;
+
+    uiDrawMessage("GitHub OTA", "Checking for update...", "", uiPrimary());
+    String remoteSig = fetchRemoteReleaseSig(cfg.otaUrl);
+    if (remoteSig.length() <= 2) return;
+
+    // First-time baseline: record current release signature without re-flashing
+    if (cfg.lastOtaSig.length() == 0) {
+        settingsSaveOtaSig(remoteSig);
+        return;
+    }
+
+    if (remoteSig != cfg.lastOtaSig) {
+        halBeep(1800, 30);
+        uiDrawMessage("New Update!", "Found new GitHub build", "Installing in 2s (C:Skip)", COL_GREEN);
+        uint32_t wStart = millis();
+        while (millis() - wStart < 2000) {
+            if (halPollButtons() == BTN_C_SHORT) return;
+            delay(20);
+        }
+        runGithubOtaUpdate(false);
+    }
+}
+
 static void setupWebRoutes() {
     if (s_routesReady) return;
     s_routesReady = true;
@@ -441,6 +605,7 @@ static void setupWebRoutes() {
     s_server.on("/", HTTP_GET, []() {
         s_server.send_P(200, "text/html", WEBUI_HTML);
     });
+
     s_server.on("/api/ai", HTTP_POST, []() {
         if (s_server.hasArg("key")) {
             settingsSaveAi(s_server.arg("key"), s_server.arg("model"));
@@ -448,16 +613,21 @@ static void setupWebRoutes() {
         s_server.send(200, "text/plain", "OK");
     });
 
+    s_server.on("/api/otaurl", HTTP_POST, []() {
+        if (s_server.hasArg("url")) {
+            settingsSaveOtaUrl(s_server.arg("url"));
+            settingsSaveOtaSig("");
+        }
+        s_server.send(200, "text/plain", "OK");
+    });
+
     s_server.on("/api/status", HTTP_GET, []() {
-        char buf[160];
-        snprintf(buf, sizeof(buf),
-            "{\"used\":%u,\"total\":%u,\"bat\":%u,\"volts\":\"%.2f\"}",
-            (unsigned)LittleFS.usedBytes(),
-            (unsigned)LittleFS.totalBytes(),
-            (unsigned)halGetBatteryPercent(),
-            halGetBatteryVoltage()
-        );
-        s_server.send(200, "application/json", buf);
+        String json = "{\"used\":" + String((unsigned)LittleFS.usedBytes()) +
+                      ",\"total\":" + String((unsigned)LittleFS.totalBytes()) +
+                      ",\"bat\":" + String((unsigned)halGetBatteryPercent()) +
+                      ",\"volts\":\"" + String(halGetBatteryVoltage(), 2) + "\"" +
+                      ",\"otaUrl\":\"" + jsonEscape(cfg.otaUrl) + "\"}";
+        s_server.send(200, "application/json", json);
     });
 
     s_server.on("/api/routine", HTTP_GET, []() {
@@ -519,7 +689,7 @@ static void setupWebRoutes() {
                     String fp = String(f.path());
                     if (!fp.startsWith("/")) fp = String(dirPath) + "/" + fp;
                     fp.replace("//", "/");
-                    if (fp != "/routine.txt") {
+                    if (fp != "/routine.txt" && fp != "/rec.wav") {
                         String fname = fp;
                         int slash = fname.lastIndexOf('/');
                         if (slash >= 0) fname = fname.substring(slash + 1);
@@ -601,7 +771,7 @@ static void setupWebRoutes() {
     });
 }
 
-static bool connectToWifi(const String& ssid, const String& pass) {
+static bool connectToWifi(const String& ssid, const String& pass, bool allowAutoOta = true) {
     uiDrawMessage("Wi-Fi", ("SSID: " + ssid).c_str(), "Connecting...", uiPrimary());
     uiDrawFooter("C:Cancel");
     WiFi.mode(WIFI_STA);
@@ -624,6 +794,9 @@ static bool connectToWifi(const String& ssid, const String& pass) {
     if (WiFi.status() == WL_CONNECTED) {
         uiDrawMessage("Wi-Fi", "Connected!", "Syncing live RTC time...", COL_GREEN);
         rtcSyncNTP(3500);
+        if (allowAutoOta) {
+            autoCheckGithubRelease();
+        }
         return true;
     }
     return false;
@@ -692,7 +865,7 @@ bool wifiScanAndPick() {
                     continue;
                 }
             }
-            if (connectToWifi(pickedSsid, pass)) {
+            if (connectToWifi(pickedSsid, pass, true)) {
                 settingsSaveWifi(pickedSsid, pass);
                 WiFi.scanDelete();
                 halBeep(2000, 40);
@@ -809,7 +982,7 @@ void wifiBootPrompt() {
     while (millis() - start < 8000) {
         BtnEvent ev = halPollButtons();
         if (ev == BTN_A_SHORT) {
-            if (connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
+            if (connectToWifi(cfg.wifiSsid, cfg.wifiPass, true)) {
                 halBeep(2000, 35);
                 uiDrawMessage("Wi-Fi", "Connected & Synced!", WiFi.localIP().toString().c_str(), COL_GREEN);
                 delay(900);
@@ -830,34 +1003,42 @@ void wifiBootPrompt() {
 
 void appOtaRun() {
     int sel = 0;
+    int top = 0;
     bool redraw = true;
 
     while (true) {
         bool connected = (WiFi.status() == WL_CONNECTED);
-        const char* items[5] = {
+        const char* items[7] = {
             connected ? "Open Wi-Fi WebUI" : "Connect My Wi-Fi",
             "Start AP Mode",
+            "GitHub Update (Keep)",
+            "GitHub Clean Update",
             "Change Wi-Fi / Pass",
             connected ? "Disconnect Wi-Fi" : "Back to Menu",
             "Back to Menu"
         };
-        int count = connected ? 5 : 4;
+        int count = connected ? 7 : 6;
         if (sel >= count) sel = 0;
+
+        const int VISIBLE = 5;
+        if (sel < top) top = sel;
+        if (sel >= top + VISIBLE) top = sel - VISIBLE + 1;
 
         if (redraw) {
             redraw = false;
             uint16_t bgMain = uiBg();
             gfx->fillScreen(bgMain);
             uiDrawHeader("OTA Uploader");
-            for (int i = 0; i < count; i++) {
+            for (int i = 0; i < VISIBLE && (top + i) < count; i++) {
+                int idx = top + i;
                 int y = BODY_Y + 2 + i * 11;
-                bool act = (i == sel);
+                bool act = (idx == sel);
                 uint16_t bg = act ? uiPrimary() : bgMain;
                 uint16_t fg = act ? uiContrastOn(bg) : uiText();
                 gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                 gfx->setTextColor(fg, bg);
                 gfx->setCursor(6, y + 1);
-                gfx->print(items[i]);
+                gfx->print(items[idx]);
             }
             uiDrawFooter("A:Select B:Dn H-C:Ex");
         }
@@ -874,31 +1055,30 @@ void appOtaRun() {
         } else if (ev == BTN_A_SHORT) {
             halBeep(1400, 20);
             if (sel == 0) {
-                if (WiFi.status() == WL_CONNECTED) {
-                    runWebPortal(false);
-                } else if (cfg.wifiSsid.length() > 0 && connectToWifi(cfg.wifiSsid, cfg.wifiPass)) {
-                    runWebPortal(false);
-                } else if (wifiScanAndPick()) {
-                    runWebPortal(false);
-                }
-                redraw = true;
+                if (WiFi.status() == WL_CONNECTED) runWebPortal(false);
+                else if (cfg.wifiSsid.length() > 0 && connectToWifi(cfg.wifiSsid, cfg.wifiPass, true)) runWebPortal(false);
+                else if (wifiScanAndPick()) runWebPortal(false);
             } else if (sel == 1) {
                 runWebPortal(true);
-                redraw = true;
             } else if (sel == 2) {
-                if (wifiScanAndPick()) {
-                    runWebPortal(false);
+                if (uiConfirmDialog("GitHub Update", "Flash latest .bin?")) {
+                    runGithubOtaUpdate(false);
                 }
-                redraw = true;
-            } else if (connected && sel == 3) {
+            } else if (sel == 3) {
+                if (uiConfirmDialog("Clean FW Update", "Flash & wipe old files?")) {
+                    runGithubOtaUpdate(true);
+                }
+            } else if (sel == 4) {
+                if (wifiScanAndPick()) runWebPortal(false);
+            } else if (connected && sel == 5) {
                 WiFi.disconnect(true);
                 WiFi.mode(WIFI_OFF);
                 uiDrawMessage("Wi-Fi", "Disconnected", "Battery saved", COL_YELLOW);
                 delay(700);
-                redraw = true;
             } else {
                 return;
             }
+            redraw = true;
         }
         halCheckIdleAndSleep();
         delay(15);
