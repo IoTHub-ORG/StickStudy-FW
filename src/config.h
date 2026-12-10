@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "2.0"
+#define FW_VERSION "2.1"
 #define SCREEN_W 160
 #define SCREEN_H 82
 
@@ -60,7 +60,6 @@ enum AppId : uint8_t {
     APP_CLOCK,
     APP_SETTINGS
 };
-
 
 enum IdleMode : uint8_t {
     IDLE_DIRECT_SLEEP = 0,
@@ -127,17 +126,17 @@ struct DeviceSettings {
     uint16_t sleepSec;        // 0=Off, 30, 60, 180, 300
     bool bootWifiAsk;
     bool buzzerOn;
-    
-    uint8_t pomFocusMin;
-    uint8_t pomBreakMin;
+    uint8_t pomFocusMin;      // 10, 15, 25, 45
+    uint8_t pomBreakMin;      // 3, 5, 10
     String groqApiKey;
     String groqModel;
-    uint8_t micGain;          // 2, 4, 8, 12, 16, 24, 32
+    uint8_t micGain;          // 2, 4, 8, 12, 16, 24, 32 (Default 8x)
     uint8_t micClkPin;        // Default 0 (SPM1423 CLK)
     uint8_t micDataPin;       // Default 34 (SPM1423 DATA)
-    uint8_t micChannel;       // 0=Auto, 1=Slot0(L), 2=Slot1(R)
+    uint8_t micChannel;       // 0=Auto, 1=Slot0(L), 2=Slot1(R) (Default 1)
     bool micDsr16;            // true=16S (2.0MHz), false=8S (1.0MHz)
-    uint16_t micMinPeak;      // Silence gate (0=Off, 300..2000)
+    uint16_t micMinPeak;      // Silence gate (Default 1200)
+    String otaUrl;            // Direct GitHub Releases .bin URL
+    String lastOtaSig;        // ETag/Size signature of last installed release
+    bool autoOtaUpdate;       // Auto-check & install new GitHub release on Wi-Fi connect
 };
-
-
