@@ -1,4 +1,5 @@
 #include "hal.h"
+#include "imu.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -245,6 +246,7 @@ void halInit() {
 
     settingsLoad();
     rtcReadFromHardware();
+    imuInit();
 
     g_fsReady = LittleFS.begin(true);
     if (g_fsReady && !LittleFS.exists("/formulas")) {
@@ -337,6 +339,11 @@ BtnEvent halPollButtons() {
             return BTN_C_LONG;
         }
     }
+
+    // Check Hands-Free Kinetic Gestures when active
+    BtnEvent gest = imuPollGesture();
+    if (gest != BTN_NONE) return gest;
+
     return BTN_NONE;
 }
 
@@ -622,6 +629,17 @@ void halCheckIdleAndSleep() {
     }
 }
 
+static void applyDefaultImuValues() {
+    cfg.imuGyroBias[0]  = 0.0f; cfg.imuGyroBias[1]  = 0.0f; cfg.imuGyroBias[2]  = 0.0f;
+    cfg.imuCenterAcc[0] = 0.0f; cfg.imuCenterAcc[1] = 0.0f; cfg.imuCenterAcc[2] = 1.0f;
+    cfg.imuFwdAxis[0]   = 1.0f; cfg.imuFwdAxis[1]   = 0.0f; cfg.imuFwdAxis[2]   = 0.0f;
+    cfg.imuLeftAxis[0]  = 0.0f; cfg.imuLeftAxis[1]  = 1.0f; cfg.imuLeftAxis[2]  = 0.0f;
+    cfg.imuUpAxis[0]    = 0.0f; cfg.imuUpAxis[1]    = 0.0f; cfg.imuUpAxis[2]    = 1.0f;
+    cfg.imuTiltThresh   = 22;
+    cfg.airMouseSpeed   = 2;
+    cfg.handsFreeBoot   = false;
+}
+
 void settingsLoad() {
     s_prefs.begin("stickstudy", true);
     cfg.wifiSsid        = s_prefs.getString("ssid", "");
@@ -642,7 +660,6 @@ void settingsLoad() {
     cfg.pomFocusMin     = s_prefs.getUChar("pomFocus", 25);
     cfg.pomBreakMin     = s_prefs.getUChar("pomBreak", 5);
 
-    // Migrate old single-key NVS ("aiKey"/"aiMod") seamlessly if new keys aren't set yet
     String legacyKey    = s_prefs.getString("aiKey", "");
     String legacyMod    = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
 
@@ -654,7 +671,6 @@ void settingsLoad() {
     cfg.llmKey          = s_prefs.getString("llmKey", legacyKey);
     cfg.llmModel        = s_prefs.getString("llmMod", legacyMod);
 
-    // Tuned M5StickC Plus2 SPM1423 defaults: Gain 8x, Slot0(L), 16S, CLK 0, DATA 34, Gate 1200
     cfg.micGain         = s_prefs.getUChar("micGain", 8);
     cfg.micClkPin       = s_prefs.getUChar("micClk", 0);
     cfg.micDataPin      = s_prefs.getUChar("micDat", 34);
@@ -666,6 +682,26 @@ void settingsLoad() {
         "https://github.com/IoTHub-ORG/StickStudy-FW/releases/latest/download/StickStudy-m5stack-cplus2-M5Launcher.bin");
     cfg.lastOtaSig      = s_prefs.getString("otaSig", "");
     cfg.autoOtaUpdate   = s_prefs.getBool("autoOta", true);
+
+    applyDefaultImuValues();
+    if (s_prefs.getBytesLength("imuBias") == sizeof(cfg.imuGyroBias)) {
+        s_prefs.getBytes("imuBias", cfg.imuGyroBias, sizeof(cfg.imuGyroBias));
+    }
+    if (s_prefs.getBytesLength("imuCent") == sizeof(cfg.imuCenterAcc)) {
+        s_prefs.getBytes("imuCent", cfg.imuCenterAcc, sizeof(cfg.imuCenterAcc));
+    }
+    float axes[9];
+    if (s_prefs.getBytesLength("imuAxes") == sizeof(axes)) {
+        s_prefs.getBytes("imuAxes", axes, sizeof(axes));
+        for (int i = 0; i < 3; i++) {
+            cfg.imuFwdAxis[i]  = axes[i];
+            cfg.imuLeftAxis[i] = axes[3 + i];
+            cfg.imuUpAxis[i]   = axes[6 + i];
+        }
+    }
+    cfg.imuTiltThresh   = s_prefs.getUChar("imuTilt", 22);
+    cfg.airMouseSpeed   = s_prefs.getUChar("amSpd", 2);
+    cfg.handsFreeBoot   = s_prefs.getBool("hfBoot", false);
     s_prefs.end();
 
     if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
@@ -677,6 +713,8 @@ void settingsLoad() {
     if (cfg.idleMode > IDLE_SCREEN_SAVER) cfg.idleMode = IDLE_SCREEN_SAVER;
     if (cfg.micGain < 2 || cfg.micGain > 32) cfg.micGain = 8;
     if (cfg.micChannel > 2) cfg.micChannel = 1;
+    if (cfg.imuTiltThresh < 12 || cfg.imuTiltThresh > 45) cfg.imuTiltThresh = 22;
+    if (cfg.airMouseSpeed < 1 || cfg.airMouseSpeed > 4) cfg.airMouseSpeed = 2;
 }
 
 void settingsSave() {
@@ -706,6 +744,28 @@ void settingsSave() {
     s_prefs.end();
 }
 
+void settingsSaveImu() {
+    float axes[9];
+    for (int i = 0; i < 3; i++) {
+        axes[i]     = cfg.imuFwdAxis[i];
+        axes[3 + i] = cfg.imuLeftAxis[i];
+        axes[6 + i] = cfg.imuUpAxis[i];
+    }
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putBytes("imuBias", cfg.imuGyroBias, sizeof(cfg.imuGyroBias));
+    s_prefs.putBytes("imuCent", cfg.imuCenterAcc, sizeof(cfg.imuCenterAcc));
+    s_prefs.putBytes("imuAxes", axes, sizeof(axes));
+    s_prefs.putUChar("imuTilt", cfg.imuTiltThresh);
+    s_prefs.putUChar("amSpd", cfg.airMouseSpeed);
+    s_prefs.putBool("hfBoot", cfg.handsFreeBoot);
+    s_prefs.end();
+}
+
+void settingsResetImu() {
+    applyDefaultImuValues();
+    settingsSaveImu();
+}
+
 void settingsSaveWifi(const String& ssid, const String& pass) {
     cfg.wifiSsid = ssid;
     cfg.wifiPass = pass;
@@ -721,7 +781,7 @@ void settingsClearWifi() {
 
 void settingsSaveStt(const String& url, const String& key, const String& model) {
     if (url.length() > 0)   cfg.sttUrl   = url;
-    if (key.length() > 0)   cfg.sttKey   = key;   // Keep existing key if blank
+    if (key.length() > 0)   cfg.sttKey   = key;
     if (model.length() > 0) cfg.sttModel = model;
     s_prefs.begin("stickstudy", false);
     s_prefs.putString("sttUrl", cfg.sttUrl);
@@ -732,7 +792,7 @@ void settingsSaveStt(const String& url, const String& key, const String& model) 
 
 void settingsSaveLlm(const String& url, const String& key, const String& model) {
     if (url.length() > 0)   cfg.llmUrl   = url;
-    if (key.length() > 0)   cfg.llmKey   = key;   // Keep existing key if blank
+    if (key.length() > 0)   cfg.llmKey   = key;
     if (model.length() > 0) cfg.llmModel = model;
     s_prefs.begin("stickstudy", false);
     s_prefs.putString("llmUrl", cfg.llmUrl);
