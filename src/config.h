@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "2.2"
+#define FW_VERSION "2.3"
 #define SCREEN_W 160
 #define SCREEN_H 82
 
@@ -10,7 +10,7 @@
 #define BODY_Y   HEADER_H
 #define BODY_H   (SCREEN_H - HEADER_H - FOOTER_H)
 
-// M5StickC Plus2 built-in BM8563 RTC I2C pins
+// M5StickC Plus2 built-in BM8563 RTC & MPU6886 IMU I2C pins
 #define PIN_RTC_SDA   21
 #define PIN_RTC_SCL   22
 #define BM8563_ADDR   0x51
@@ -55,6 +55,7 @@ enum AppId : uint8_t {
     APP_FILES,
     APP_ROUTINE,
     APP_AI,
+    APP_AIRMOUSE,
     APP_CALC,
     APP_POMODORO,
     APP_CLOCK,
@@ -130,12 +131,12 @@ struct DeviceSettings {
     uint8_t pomBreakMin;      // 3, 5, 10
 
     // Separate Browser-Configurable Speech-to-Text (STT) & Text Gen (LLM)
-    String sttUrl;            // OpenAI-compatible audio/transcriptions endpoint
-    String sttKey;            // STT API key
-    String sttModel;          // STT model name
-    String llmUrl;            // OpenAI-compatible chat/completions endpoint
-    String llmKey;            // LLM API key
-    String llmModel;          // LLM model name
+    String sttUrl;
+    String sttKey;
+    String sttModel;
+    String llmUrl;
+    String llmKey;
+    String llmModel;
 
     // Microphone hardware tuning
     uint8_t micGain;          // Default 8x
@@ -146,7 +147,17 @@ struct DeviceSettings {
     uint16_t micMinPeak;      // Silence gate (Default 1200)
 
     // GitHub Auto-OTA
-    String otaUrl;            // Direct GitHub Releases .bin URL
-    String lastOtaSig;        // ETag/Size signature of last installed release
-    bool autoOtaUpdate;       // Auto-check & install new GitHub release on Wi-Fi connect
+    String otaUrl;
+    String lastOtaSig;
+    bool autoOtaUpdate;
+
+    // MPU6886 6-Axis IMU Custom Orientation & Air Mouse Settings
+    float imuGyroBias[3];     // Zero-rate gyro offsets (deg/s)
+    float imuCenterAcc[3];    // Neutral gravity reference vector (g)
+    float imuFwdAxis[3];      // Unit vector for Forward (-Fwd = Backward)
+    float imuLeftAxis[3];     // Unit vector for Left (-Left = Right)
+    float imuUpAxis[3];       // Unit vector for Z-Up (-Up = Down)
+    uint8_t imuTiltThresh;    // Gesture trigger angle in degrees (15..40)
+    uint8_t airMouseSpeed;    // BT Air Mouse speed multiplier (1..4)
+    bool handsFreeBoot;       // Remember global hands-free gesture toggle
 };
