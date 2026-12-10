@@ -2,6 +2,7 @@
 #include "hal.h"
 #include "ui.h"
 #include "wifi_ota.h"
+#include "ai_app.h"
 #include <WiFi.h>
 
 static void runCustomColorsMenu() {
@@ -100,6 +101,122 @@ static void runCustomColorsMenu() {
     }
 }
 
+static void runMicSettingsMenu() {
+    static const uint8_t GAIN_OPTS[7]   = { 2, 4, 8, 12, 16, 24, 32 };
+    static const uint8_t CLK_OPTS[5]    = { 0, 25, 26, 32, 33 };
+    static const uint8_t DATA_OPTS[6]   = { 34, 36, 26, 25, 32, 33 };
+    static const uint16_t GATE_OPTS[5]  = { 0, 300, 600, 1200, 2000 };
+    static const char* CH_NAMES[3]      = { "Auto", "Slot0(L)", "Slot1(R)" };
+    static const int COUNT = 8;
+
+    int sel = 0;
+    int top = 0;
+    bool redraw = true;
+
+    while (true) {
+        if (redraw) {
+            redraw = false;
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
+            uiDrawHeader("Microphone");
+
+            const int VISIBLE = 5;
+            if (sel < top) top = sel;
+            if (sel >= top + VISIBLE) top = sel - VISIBLE + 1;
+
+            for (int i = 0; i < VISIBLE && (top + i) < COUNT; i++) {
+                int idx = top + i;
+                int y = BODY_Y + 2 + i * 11;
+                bool act = (idx == sel);
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
+                gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(4, y + 1);
+
+                char line[30];
+                switch (idx) {
+                    case 0: snprintf(line, sizeof(line), "Live Mic Test (VU) >"); break;
+                    case 1: snprintf(line, sizeof(line), "Mic Gain: %ux", cfg.micGain); break;
+                    case 2: snprintf(line, sizeof(line), "Channel: %s", CH_NAMES[cfg.micChannel % 3]); break;
+                    case 3: snprintf(line, sizeof(line), "PDM Rate: %s", cfg.micDsr16 ? "16S (2MHz)" : "8S (1MHz)"); break;
+                    case 4: snprintf(line, sizeof(line), "CLK Pin: GPIO %u", cfg.micClkPin); break;
+                    case 5: snprintf(line, sizeof(line), "DATA Pin: GPIO %u", cfg.micDataPin); break;
+                    case 6:
+                        if (cfg.micMinPeak == 0) snprintf(line, sizeof(line), "Silence Gate: OFF");
+                        else snprintf(line, sizeof(line), "Silence Gate: %u", cfg.micMinPeak);
+                        break;
+                    default: snprintf(line, sizeof(line), "< Back"); break;
+                }
+                gfx->print(line);
+            }
+            uiDrawFooter("A:Cycle/Test H-C:Back");
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) { sel = (sel + 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_SHORT) { sel = (sel + COUNT - 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_LONG) return;
+        else if (ev == BTN_A_SHORT) {
+            halBeep(1500, 15);
+            switch (sel) {
+                case 0:
+                    appAiMicTest();
+                    break;
+                case 1: {
+                    int next = 0;
+                    for (int k = 0; k < 7; k++) {
+                        if (GAIN_OPTS[k] > cfg.micGain) { next = k; break; }
+                    }
+                    cfg.micGain = GAIN_OPTS[next];
+                    settingsSave();
+                    break;
+                }
+                case 2:
+                    cfg.micChannel = (cfg.micChannel + 1) % 3;
+                    settingsSave();
+                    break;
+                case 3:
+                    cfg.micDsr16 = !cfg.micDsr16;
+                    settingsSave();
+                    break;
+                case 4: {
+                    int next = 0;
+                    for (int k = 0; k < 5; k++) {
+                        if (CLK_OPTS[k] == cfg.micClkPin) { next = (k + 1) % 5; break; }
+                    }
+                    cfg.micClkPin = CLK_OPTS[next];
+                    settingsSave();
+                    break;
+                }
+                case 5: {
+                    int next = 0;
+                    for (int k = 0; k < 6; k++) {
+                        if (DATA_OPTS[k] == cfg.micDataPin) { next = (k + 1) % 6; break; }
+                    }
+                    cfg.micDataPin = DATA_OPTS[next];
+                    settingsSave();
+                    break;
+                }
+                case 6: {
+                    int next = 0;
+                    for (int k = 0; k < 5; k++) {
+                        if (GATE_OPTS[k] == cfg.micMinPeak) { next = (k + 1) % 5; break; }
+                    }
+                    cfg.micMinPeak = GATE_OPTS[next];
+                    settingsSave();
+                    break;
+                }
+                default:
+                    return;
+            }
+            redraw = true;
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
+
 static void runTimeUtcMenu() {
     int sel = 0;
     const int COUNT = 3;
@@ -185,7 +302,7 @@ static void runTimeUtcMenu() {
 
 void appSettingsRun() {
     static const uint16_t SLEEP_OPTS[5] = { 0, 30, 60, 180, 300 };
-    static const int ITEM_COUNT = 16;
+    static const int ITEM_COUNT = 17;
 
     int sel = 0;
     int top = 0;
@@ -217,28 +334,29 @@ void appSettingsRun() {
                 switch (idx) {
                     case 0:  snprintf(line, sizeof(line), "Brightness: %u%%", cfg.brightness); break;
                     case 1:  snprintf(line, sizeof(line), "UI Colors >"); break;
-                    case 2:  snprintf(line, sizeof(line), "Time & UTC (%s)", rtcFormatUtcOffset(cfg.utcOffsetMin).substring(3).c_str()); break;
-                    case 3:  snprintf(line, sizeof(line), "Keys: %s", cfg.kbGridMode ? "2D (B-H C-V)" : "1D (Linear)"); break;
-                    case 4: {
+                    case 2:  snprintf(line, sizeof(line), "Microphone >"); break;
+                    case 3:  snprintf(line, sizeof(line), "Time & UTC (%s)", rtcFormatUtcOffset(cfg.utcOffsetMin).substring(3).c_str()); break;
+                    case 4:  snprintf(line, sizeof(line), "Keys: %s", cfg.kbGridMode ? "2D (B-H C-V)" : "1D (Linear)"); break;
+                    case 5: {
                         const char* im = (cfg.idleMode == IDLE_SCREEN_SAVER) ? "Saver" :
                                          (cfg.idleMode == IDLE_POCKET_LOCK ? "Lock" : "Sleep");
                         snprintf(line, sizeof(line), "Idle Mode: %s", im);
                         break;
                     }
-                    case 5:
+                    case 6:
                         if (cfg.sleepSec == 0) snprintf(line, sizeof(line), "Auto-Sleep: OFF");
                         else snprintf(line, sizeof(line), "Auto-Sleep: %us", cfg.sleepSec);
                         break;
-                    case 6:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
-                    case 7:  snprintf(line, sizeof(line), "Lock Screen Now"); break;
-                    case 8:  snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
-                    case 9:  snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
-                    case 10: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
-                    case 11: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
-                    case 12: snprintf(line, sizeof(line), "Reboot Device"); break;
-                    case 13: snprintf(line, sizeof(line), "Power Off"); break;
-                    case 14: snprintf(line, sizeof(line), "Reset Settings Only"); break;
-                    case 15: snprintf(line, sizeof(line), "Format Study Files"); break;
+                    case 7:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
+                    case 8:  snprintf(line, sizeof(line), "Lock Screen Now"); break;
+                    case 9:  snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
+                    case 10: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
+                    case 11: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
+                    case 12: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
+                    case 13: snprintf(line, sizeof(line), "Reboot Device"); break;
+                    case 14: snprintf(line, sizeof(line), "Power Off"); break;
+                    case 15: snprintf(line, sizeof(line), "Reset Settings Only"); break;
+                    case 16: snprintf(line, sizeof(line), "Format Study Files"); break;
                 }
                 gfx->print(line);
             }
@@ -266,17 +384,20 @@ void appSettingsRun() {
                     runCustomColorsMenu();
                     break;
                 case 2:
-                    runTimeUtcMenu();
+                    runMicSettingsMenu();
                     break;
                 case 3:
+                    runTimeUtcMenu();
+                    break;
+                case 4:
                     cfg.kbGridMode = !cfg.kbGridMode;
                     settingsSave();
                     break;
-                case 4:
+                case 5:
                     cfg.idleMode = (cfg.idleMode + 1) % 3;
                     settingsSave();
                     break;
-                case 5: {
+                case 6: {
                     int next = 0;
                     for (int k = 0; k < 5; k++) {
                         if (SLEEP_OPTS[k] == cfg.sleepSec) { next = (k + 1) % 5; break; }
@@ -285,24 +406,24 @@ void appSettingsRun() {
                     settingsSave();
                     break;
                 }
-                case 6:
+                case 7:
                     halEnterScreenSaver(false);
                     break;
-                case 7:
+                case 8:
                     halEnterPocketLock();
                     break;
-                case 8:
+                case 9:
                     cfg.bootWifiAsk = !cfg.bootWifiAsk;
                     settingsSave();
                     break;
-                case 9:
+                case 10:
                     cfg.buzzerOn = !cfg.buzzerOn;
                     settingsSave();
                     break;
-                case 10:
+                case 11:
                     wifiScanAndPick();
                     break;
-                case 11:
+                case 12:
                     if (uiConfirmDialog("Forget Wi-Fi", "Clear saved Wi-Fi?")) {
                         settingsClearWifi();
                         WiFi.disconnect(true);
@@ -310,20 +431,20 @@ void appSettingsRun() {
                         delay(900);
                     }
                     break;
-                case 12:
+                case 13:
                     ESP.restart();
                     break;
-                case 13:
+                case 14:
                     halPowerOff();
                     break;
-                case 14:
-                    if (uiConfirmDialog("Reset Config", "Reset UI, UTC & Wi-Fi?")) {
+                case 15:
+                    if (uiConfirmDialog("Reset Config", "Reset UI, Mic & Wi-Fi?")) {
                         settingsResetDefaults();
                         uiDrawMessage("Settings", "Defaults restored!", "Study files safe.", COL_GREEN);
                         delay(900);
                     }
                     break;
-                case 15:
+                case 16:
                     if (uiConfirmDialog("Format LittleFS", "Erase ALL study files?")) {
                         LittleFS.format();
                         LittleFS.begin(true);
@@ -339,4 +460,3 @@ void appSettingsRun() {
         delay(12);
     }
 }
-
