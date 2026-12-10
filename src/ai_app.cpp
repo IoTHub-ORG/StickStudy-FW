@@ -3,12 +3,65 @@
 #include "ui.h"
 #include "wifi_ota.h"
 #include <WiFi.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <driver/i2s.h>
 
 #define MIC_RATE      16000
 #define REC_PATH      "/rec.wav"
 #define MAX_REC_MS    8000
+
+// =============================================================================
+// Universal URL Parser (supports https:// and http:// + auto-completes base URLs)
+// =============================================================================
+struct ParsedUrl {
+    bool isHttps;
+    String host;
+    uint16_t port;
+    String path;
+};
+
+static bool parseEndpointUrl(String rawUrl, const char* defaultSuffix, ParsedUrl& out) {
+    rawUrl.trim();
+    if (rawUrl.startsWith("https://")) {
+        out.isHttps = true;
+        out.port = 443;
+        rawUrl = rawUrl.substring(8);
+    } else if (rawUrl.startsWith("http://")) {
+        out.isHttps = false;
+        out.port = 80;
+        rawUrl = rawUrl.substring(7);
+    } else {
+        return false;
+    }
+
+    int slash = rawUrl.indexOf('/');
+    String hostPort = (slash >= 0) ? rawUrl.substring(0, slash) : rawUrl;
+    out.path = (slash >= 0) ? rawUrl.substring(slash) : "/";
+
+    int colon = hostPort.indexOf(':');
+    if (colon >= 0) {
+        out.host = hostPort.substring(0, colon);
+        out.port = (uint16_t)hostPort.substring(colon + 1).toInt();
+        if (out.port == 0) out.port = out.isHttps ? 443 : 80;
+    } else {
+        out.host = hostPort;
+    }
+
+    if (out.host.length() < 3) return false;
+
+    // Auto-complete if user pasted a base URL (e.g. .../v1 or .../openai/)
+    if (defaultSuffix && defaultSuffix[0] != '\0') {
+        String pLow = out.path;
+        pLow.toLowerCase();
+        if (pLow == "/" || pLow.endsWith("/v1") || pLow.endsWith("/v1/") ||
+            pLow.endsWith("/openai") || pLow.endsWith("/openai/")) {
+            if (!out.path.endsWith("/")) out.path += "/";
+            out.path += defaultSuffix;
+        }
+    }
+    return true;
+}
 
 // =============================================================================
 // UTF-8 Sanitizer for crisp 7-bit ASCII display on ST7735S
@@ -85,7 +138,7 @@ static String sanitizeAiText(const String& raw) {
 }
 
 // =============================================================================
-// JSON Helpers (extract string field & escape prompt safely)
+// JSON Helpers (null-safe string extractor & prompt escaper)
 // =============================================================================
 static String jsonEscapeStr(const String& s) {
     String out;
@@ -104,47 +157,60 @@ static String jsonEscapeStr(const String& s) {
 
 static String extractJsonField(const String& json, const char* key) {
     String pat = String("\"") + key + "\"";
-    int kPos = json.indexOf(pat);
-    if (kPos < 0) return "";
-    int colon = json.indexOf(':', kPos + pat.length());
-    if (colon < 0) return "";
-    int qStart = json.indexOf('"', colon + 1);
-    if (qStart < 0) return "";
+    int searchFrom = 0;
 
-    String out;
-    size_t i = qStart + 1;
-    while (i < json.length()) {
-        char c = json[i];
-        if (c == '\\' && i + 1 < json.length()) {
-            char nxt = json[i + 1];
-            if (nxt == '"' || nxt == '\\' || nxt == '/') { out += nxt; i += 2; }
-            else if (nxt == 'n' || nxt == 'r') { out += '\n'; i += 2; }
-            else if (nxt == 't') { out += ' '; i += 2; }
-            else if (nxt == 'u' && i + 5 < json.length()) {
-                String hex = json.substring(i + 2, i + 6);
-                uint16_t cp = (uint16_t)strtol(hex.c_str(), nullptr, 16);
-                if (cp >= 32 && cp <= 126) out += (char)cp;
-                else if (cp == 0x00B0) out += "deg";
-                else if (cp == 0x00B2) out += "^2";
-                else if (cp == 0x00D7) out += "*";
-                else if (cp == 0x2212 || cp == 0x2013) out += "-";
-                i += 6;
-            } else {
-                i += 2;
-            }
-        } else if (c == '"') {
-            break;
-        } else {
-            out += c;
+    while (true) {
+        int kPos = json.indexOf(pat, searchFrom);
+        if (kPos < 0) return "";
+        int colon = json.indexOf(':', kPos + pat.length());
+        if (colon < 0) return "";
+
+        size_t i = colon + 1;
+        while (i < json.length() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
             i++;
         }
+        if (i >= json.length()) return "";
+
+        // Skip null/object/number values cleanly so we never read a later field by mistake
+        if (json[i] != '"') {
+            searchFrom = (int)i + 1;
+            continue;
+        }
+
+        String out;
+        i++;
+        while (i < json.length()) {
+            char c = json[i];
+            if (c == '\\' && i + 1 < json.length()) {
+                char nxt = json[i + 1];
+                if (nxt == '"' || nxt == '\\' || nxt == '/') { out += nxt; i += 2; }
+                else if (nxt == 'n' || nxt == 'r') { out += '\n'; i += 2; }
+                else if (nxt == 't') { out += ' '; i += 2; }
+                else if (nxt == 'u' && i + 5 < json.length()) {
+                    String hex = json.substring(i + 2, i + 6);
+                    uint16_t cp = (uint16_t)strtol(hex.c_str(), nullptr, 16);
+                    if (cp >= 32 && cp <= 126) out += (char)cp;
+                    else if (cp == 0x00B0) out += "deg";
+                    else if (cp == 0x00B2) out += "^2";
+                    else if (cp == 0x00D7) out += "*";
+                    else if (cp == 0x2212 || cp == 0x2013) out += "-";
+                    i += 6;
+                } else {
+                    i += 2;
+                }
+            } else if (c == '"') {
+                break;
+            } else {
+                out += c;
+                i++;
+            }
+        }
+        return out;
     }
-    return out;
 }
 
 // =============================================================================
 // Shared Configurable PDM I2S Driver Init & Warmup
-// Uses Settings -> Microphone parameters (pins, gain, channel slot, DSR, gate)
 // =============================================================================
 static bool micDriverStart(int& outActiveSlot, int32_t& outDcOffset) {
     i2s_config_t i2s_cfg = {
@@ -178,7 +244,6 @@ static bool micDriverStart(int& outActiveSlot, int32_t& outDcOffset) {
     }
     i2s_set_pdm_rx_down_sample(I2S_NUM_0, cfg.micDsr16 ? I2S_PDM_DSR_16S : I2S_PDM_DSR_8S);
 
-    // Warm up PDM mic (~200 ms) and auto-lock onto active slot if set to Auto
     int16_t stereoBuf[512];
     size_t bytesRead = 0;
     uint64_t energy0 = 0, energy1 = 0;
@@ -209,7 +274,7 @@ static bool micDriverStart(int& outActiveSlot, int32_t& outDcOffset) {
 }
 
 // =============================================================================
-// Live Microphone VU Meter Test (callable directly from Settings -> Microphone)
+// Live Microphone VU Meter Test (Settings -> Microphone)
 // =============================================================================
 void appAiMicTest() {
     g_sleepInhibit = true;
@@ -270,9 +335,7 @@ void appAiMicTest() {
         }
 
         BtnEvent ev = halPollButtons();
-        if (ev == BTN_C_SHORT || ev == BTN_C_LONG || ev == BTN_A_SHORT) {
-            break;
-        }
+        if (ev == BTN_C_SHORT || ev == BTN_C_LONG || ev == BTN_A_SHORT) break;
         delay(5);
     }
 
@@ -404,12 +467,12 @@ static bool recordVoiceToWav(uint32_t& outDurationMs, String& outReason) {
 }
 
 // =============================================================================
-// HTTPS Client Helper (Content-Length & Chunked transfer encoding)
+// Generic HTTP/HTTPS Body Reader (handles Content-Length & Chunked encoding)
 // =============================================================================
-static String readHttpBody(WiFiClientSecure& client, int& outCode) {
+static String readHttpBody(Client& client, int& outCode) {
     outCode = 0;
     uint32_t t0 = millis();
-    while (!client.available() && client.connected() && (millis() - t0) < 15000) {
+    while (!client.available() && client.connected() && (millis() - t0) < 25000) {
         delay(15);
     }
     if (!client.available()) return "";
@@ -447,12 +510,12 @@ static String readHttpBody(WiFiClientSecure& client, int& outCode) {
             uint8_t buf[256];
             while (rem > 0) {
                 uint32_t wt = millis();
-                while (!client.available() && client.connected() && (millis() - wt) < 5000) delay(5);
+                while (!client.available() && client.connected() && (millis() - wt) < 6000) delay(5);
                 if (!client.available()) break;
                 int toRead = (rem > (long)sizeof(buf)) ? sizeof(buf) : (int)rem;
                 int got = client.read(buf, toRead);
                 if (got <= 0) break;
-                if (body.length() < 12000) {
+                if (body.length() < 16000) {
                     for (int k = 0; k < got; k++) body += (char)buf[k];
                 }
                 rem -= got;
@@ -461,11 +524,11 @@ static String readHttpBody(WiFiClientSecure& client, int& outCode) {
         }
     } else {
         uint32_t wt = millis();
-        while ((client.connected() || client.available()) && (millis() - wt) < 8000) {
+        while ((client.connected() || client.available()) && (millis() - wt) < 10000) {
             while (client.available()) {
                 wt = millis();
                 char c = (char)client.read();
-                if (body.length() < 12000) body += c;
+                if (body.length() < 16000) body += c;
             }
             delay(5);
         }
@@ -474,28 +537,48 @@ static String readHttpBody(WiFiClientSecure& client, int& outCode) {
 }
 
 // =============================================================================
-// Step 1: Stream /rec.wav -> Groq Whisper STT (whisper-large-v3-turbo)
+// Step 1: Universal OpenAI-Compatible STT (uses cfg.sttUrl, cfg.sttKey, cfg.sttModel)
 // =============================================================================
-static bool groqTranscribeWav(String& outTranscript, String& outErr) {
+static bool transcribeWavCustom(String& outTranscript, String& outErr) {
+    ParsedUrl u;
+    if (!parseEndpointUrl(cfg.sttUrl, "audio/transcriptions", u)) {
+        outErr = "Bad STT URL";
+        return false;
+    }
+
     File wav = LittleFS.open(REC_PATH, "r");
     if (!wav) { outErr = "No audio file"; return false; }
     size_t wavSize = wav.size();
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(15);
+    WiFiClientSecure tlsClient;
+    WiFiClient plainClient;
+    Client* client = nullptr;
 
-    if (!client.connect("api.groq.com", 443)) {
-        wav.close();
-        outErr = "TLS connect failed";
-        return false;
+    if (u.isHttps) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(25);
+        if (!tlsClient.connect(u.host.c_str(), u.port)) {
+            wav.close();
+            outErr = "STT TLS failed";
+            return false;
+        }
+        client = &tlsClient;
+    } else {
+        plainClient.setTimeout(25);
+        if (!plainClient.connect(u.host.c_str(), u.port)) {
+            wav.close();
+            outErr = "STT connect fail";
+            return false;
+        }
+        client = &plainClient;
     }
 
+    String modelName = cfg.sttModel.length() ? cfg.sttModel : "whisper-large-v3-turbo";
     const String boundary = "----StickStudyBoundary9876";
     String head =
         "--" + boundary + "\r\n"
-        "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-        "whisper-large-v3-turbo\r\n"
+        "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
+        modelName + "\r\n"
         "--" + boundary + "\r\n"
         "Content-Disposition: form-data; name=\"response_format\"\r\n\r\n"
         "json\r\n"
@@ -506,31 +589,33 @@ static bool groqTranscribeWav(String& outTranscript, String& outErr) {
     String tail = "\r\n--" + boundary + "--\r\n";
     size_t totalLen = head.length() + wavSize + tail.length();
 
-    client.print("POST /openai/v1/audio/transcriptions HTTP/1.1\r\n");
-    client.print("Host: api.groq.com\r\n");
-    client.print("Authorization: Bearer " + cfg.groqApiKey + "\r\n");
-    client.print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
-    client.print("Content-Length: " + String(totalLen) + "\r\n");
-    client.print("Connection: close\r\n\r\n");
-    client.print(head);
+    client->print("POST " + u.path + " HTTP/1.1\r\n");
+    client->print("Host: " + u.host + "\r\n");
+    if (cfg.sttKey.length() > 0) {
+        client->print("Authorization: Bearer " + cfg.sttKey + "\r\n");
+    }
+    client->print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
+    client->print("Content-Length: " + String(totalLen) + "\r\n");
+    client->print("Connection: close\r\n\r\n");
+    client->print(head);
 
     uint8_t chunk[1024];
     while (wav.available()) {
         size_t n = wav.read(chunk, sizeof(chunk));
-        if (n > 0) client.write(chunk, n);
+        if (n > 0) client->write(chunk, n);
     }
     wav.close();
-    client.print(tail);
+    client->print(tail);
 
     int code = 0;
-    String body = readHttpBody(client, code);
-    client.stop();
+    String body = readHttpBody(*client, code);
+    client->stop();
 
     if (code != 200) {
         String msg = extractJsonField(body, "message");
-        outErr = (code == 401) ? "Invalid API Key" :
-                 (code == 429) ? "Rate limit (429)" :
-                 (msg.length() ? msg : ("STT HTTP " + String(code)));
+        outErr = (code == 401 || code == 403) ? "Bad STT Key" :
+                 (code == 429) ? "STT Quota (429)" :
+                 (msg.length() ? msg.substring(0, 24) : ("STT HTTP " + String(code)));
         return false;
     }
 
@@ -544,57 +629,107 @@ static bool groqTranscribeWav(String& outTranscript, String& outErr) {
 }
 
 // =============================================================================
-// Step 2: Send Transcript -> Groq LLM (openai/gpt-oss-20b)
+// Step 2: Universal OpenAI-Compatible LLM (uses cfg.llmUrl, cfg.llmKey, cfg.llmModel)
+// Auto-handles reasoning models and retries cleanly if an endpoint rejects reasoning_effort.
 // =============================================================================
-static bool groqAskTutor(const String& question, String& outReply, String& outErr) {
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(15);
+static bool sendLlmOnce(const ParsedUrl& u, const String& question, bool includeReasoningEffort,
+                        String& outReply, int& outCode, String& outBody) {
+    WiFiClientSecure tlsClient;
+    WiFiClient plainClient;
+    Client* client = nullptr;
 
-    if (!client.connect("api.groq.com", 443)) {
-        outErr = "TLS connect failed";
-        return false;
+    if (u.isHttps) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(25);
+        if (!tlsClient.connect(u.host.c_str(), u.port)) {
+            outCode = -1;
+            return false;
+        }
+        client = &tlsClient;
+    } else {
+        plainClient.setTimeout(25);
+        if (!plainClient.connect(u.host.c_str(), u.port)) {
+            outCode = -1;
+            return false;
+        }
+        client = &plainClient;
     }
 
     String sysPrompt =
-        "You are a concise pocket study tutor on a 160x82 screen. "
-        "Give a clear, accurate answer in plain ASCII under 95 words. "
-        "Do not use markdown bold, headers, LaTeX, or emojis.";
+        "You are a clear, thorough pocket study tutor on a 160x82 screen. "
+        "Explain concepts accurately in plain ASCII (up to 180 words if asked for detail). "
+        "Do not use markdown bold, headers, LaTeX dollars, or emojis.";
 
-    String payload =
-        "{\"model\":\"" + cfg.groqModel + "\","
-        "\"messages\":["
-        "{\"role\":\"system\",\"content\":\"" + jsonEscapeStr(sysPrompt) + "\"},"
-        "{\"role\":\"user\",\"content\":\"" + jsonEscapeStr(question) + "\"}"
-        "],\"max_tokens\":220,\"temperature\":0.4}";
+    String modelName = cfg.llmModel.length() ? cfg.llmModel : "openai/gpt-oss-20b";
+    String payload = "{\"model\":\"" + jsonEscapeStr(modelName) + "\",";
+    if (includeReasoningEffort) {
+        payload += "\"reasoning_effort\":\"low\",";
+    }
+    payload += "\"messages\":["
+               "{\"role\":\"system\",\"content\":\"" + jsonEscapeStr(sysPrompt) + "\"},"
+               "{\"role\":\"user\",\"content\":\"" + jsonEscapeStr(question) + "\"}"
+               "],\"max_tokens\":900,\"temperature\":0.4}";
 
-    client.print("POST /openai/v1/chat/completions HTTP/1.1\r\n");
-    client.print("Host: api.groq.com\r\n");
-    client.print("Authorization: Bearer " + cfg.groqApiKey + "\r\n");
-    client.print("Content-Type: application/json\r\n");
-    client.print("Content-Length: " + String(payload.length()) + "\r\n");
-    client.print("Connection: close\r\n\r\n");
-    client.print(payload);
+    client->print("POST " + u.path + " HTTP/1.1\r\n");
+    client->print("Host: " + u.host + "\r\n");
+    if (cfg.llmKey.length() > 0) {
+        client->print("Authorization: Bearer " + cfg.llmKey + "\r\n");
+    }
+    client->print("Content-Type: application/json\r\n");
+    if (u.host.indexOf("openrouter.ai") >= 0) {
+        client->print("HTTP-Referer: https://github.com/StickStudy-FW\r\n");
+        client->print("X-Title: StickStudy\r\n");
+    }
+    client->print("Content-Length: " + String(payload.length()) + "\r\n");
+    client->print("Connection: close\r\n\r\n");
+    client->print(payload);
+
+    outBody = readHttpBody(*client, outCode);
+    client->stop();
+
+    if (outCode == 200) {
+        outReply = extractJsonField(outBody, "content");
+        outReply.trim();
+        return (outReply.length() > 0);
+    }
+    return false;
+}
+
+static bool askAiTutorCustom(const String& question, String& outReply, String& outErr) {
+    ParsedUrl u;
+    if (!parseEndpointUrl(cfg.llmUrl, "chat/completions", u)) {
+        outErr = "Bad LLM URL";
+        return false;
+    }
+
+    String mLow = cfg.llmModel;
+    mLow.toLowerCase();
+    bool tryReasoning = (mLow.indexOf("gpt-oss") >= 0 || mLow.indexOf("gemini-") >= 0 ||
+                         mLow.startsWith("o1") || mLow.startsWith("o3") || mLow.startsWith("o4"));
 
     int code = 0;
-    String body = readHttpBody(client, code);
-    client.stop();
+    String body;
+    bool ok = sendLlmOnce(u, question, tryReasoning, outReply, code, body);
 
-    if (code != 200) {
-        String msg = extractJsonField(body, "message");
-        outErr = (code == 401) ? "Invalid API Key" :
-                 (code == 429) ? "Rate limit (429)" :
-                 (msg.length() ? msg : ("AI HTTP " + String(code)));
-        return false;
+    if (!ok && tryReasoning && code == 400) {
+        ok = sendLlmOnce(u, question, false, outReply, code, body);
     }
 
-    outReply = extractJsonField(body, "content");
-    outReply.trim();
-    if (outReply.length() == 0) {
+    if (ok) return true;
+
+    if (code == -1) {
+        outErr = "LLM connect fail";
+    } else if (code == 200) {
         outErr = "Empty AI reply";
-        return false;
+    } else if (code == 401 || code == 403) {
+        outErr = "Bad LLM API Key";
+    } else if (code == 429) {
+        outErr = "LLM Quota (429)";
+    } else {
+        String msg = extractJsonField(body, "message");
+        outErr = msg.length() ? msg.substring(0, 24) : ("AI HTTP " + String(code));
     }
-    return true;
+    return false;
 }
 
 // =============================================================================
@@ -739,8 +874,8 @@ static void showAiResultViewer(const String& question, const String& reply) {
 void appAiRun() {
     g_sleepInhibit = true;
 
-    if (cfg.groqApiKey.length() < 10) {
-        uiDrawMessage("AI Tutor", "No Groq API key!", "Add key in OTA WebUI", COL_YELLOW);
+    if (cfg.llmUrl.length() < 8 || (cfg.llmKey.length() < 4 && cfg.llmUrl.startsWith("https://"))) {
+        uiDrawMessage("AI Tutor", "Configure STT & LLM", "Open OTA WebUI on phone", COL_YELLOW);
         uiDrawFooter("C: Back");
         while (true) {
             BtnEvent ev = halPollButtons();
@@ -796,8 +931,9 @@ void appAiRun() {
 
             gfx->setTextColor(COL_GRAY, bgMain);
             gfx->setCursor(6, 56);
-            gfx->printf("Mic:%u/%u G:%ux %s",
-                cfg.micClkPin, cfg.micDataPin, cfg.micGain, cfg.micDsr16 ? "16S" : "8S");
+            String mShow = "AI:" + cfg.llmModel;
+            if (mShow.length() > 25) mShow = mShow.substring(0, 25);
+            gfx->print(mShow);
 
             uiDrawFooter("Hold A:Talk  H-C:Exit");
         }
@@ -805,6 +941,13 @@ void appAiRun() {
         if (digitalRead(PIN_BTN_A) == LOW) {
             delay(40);
             if (digitalRead(PIN_BTN_A) == LOW) {
+                if (cfg.sttUrl.length() < 8 || (cfg.sttKey.length() < 4 && cfg.sttUrl.startsWith("https://"))) {
+                    uiDrawMessage("STT Missing", "Add STT Key & URL", "in OTA WebUI first", COL_YELLOW);
+                    delay(1400);
+                    redraw = true;
+                    continue;
+                }
+
                 uint32_t dur = 0;
                 String recReason;
                 if (!recordVoiceToWav(dur, recReason)) {
@@ -814,12 +957,12 @@ void appAiRun() {
                     continue;
                 }
 
-                uiDrawMessage("AI Tutor", "1/2 Transcribing...", "Groq Whisper Turbo", uiPrimary());
+                uiDrawMessage("AI Tutor", "1/2 Transcribing...", cfg.sttModel.substring(0, 24).c_str(), uiPrimary());
                 String transcript, err;
-                if (!groqTranscribeWav(transcript, err)) {
+                if (!transcribeWavCustom(transcript, err)) {
                     LittleFS.remove(REC_PATH);
-                    uiDrawMessage("STT Error", err.c_str(), "Check Settings>Mic", COL_RED);
-                    delay(1600);
+                    uiDrawMessage("STT Error", err.c_str(), "Check STT in WebUI", COL_RED);
+                    delay(1800);
                     redraw = true;
                     continue;
                 }
@@ -830,9 +973,9 @@ void appAiRun() {
                 uiDrawMessage("AI Tutor", "2/2 Thinking...", qPreview.c_str(), COL_GREEN);
 
                 String reply;
-                if (!groqAskTutor(transcript, reply, err)) {
-                    uiDrawMessage("AI Error", err.c_str(), "Check Wi-Fi / Quota", COL_RED);
-                    delay(1600);
+                if (!askAiTutorCustom(transcript, reply, err)) {
+                    uiDrawMessage("AI Error", err.c_str(), "Check LLM in WebUI", COL_RED);
+                    delay(1800);
                     redraw = true;
                     continue;
                 }
@@ -854,14 +997,14 @@ void appAiRun() {
             if (uiKeyboardInput("Ask AI", typedQ, false) && typedQ.length() > 0) {
                 uiDrawMessage("AI Tutor", "Thinking...", typedQ.substring(0, 24).c_str(), uiPrimary());
                 String reply, err;
-                if (groqAskTutor(typedQ, reply, err)) {
+                if (askAiTutorCustom(typedQ, reply, err)) {
                     lastQuestion = typedQ;
                     lastReply = reply;
                     halBeep(1900, 25);
                     showAiResultViewer(lastQuestion, lastReply);
                 } else {
-                    uiDrawMessage("AI Error", err.c_str(), "", COL_RED);
-                    delay(1500);
+                    uiDrawMessage("AI Error", err.c_str(), "Check LLM in WebUI", COL_RED);
+                    delay(1800);
                 }
             }
             redraw = true;
