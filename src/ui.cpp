@@ -117,6 +117,16 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
             gfx->drawFastHLine(x + 5, y + 15, 10, COL_GRAY);
             break;
 
+
+        case APP_AI:
+            // Microphone + AI sparkle icon
+            gfx->drawRoundRect(x + 8, y + 3, 8, 12, 3, c);
+            gfx->drawFastVLine(x + 12, y + 15, 5, fg);
+            gfx->drawFastHLine(x + 8, y + 20, 9, fg);
+            gfx->drawFastHLine(x + 18, y + 5, 5, COL_YELLOW);
+            gfx->drawFastVLine(x + 20, y + 3, 5, COL_YELLOW);
+            break;
+
         case APP_ROUTINE:
             gfx->drawRoundRect(x + 3, y + 3, 18, 19, 2, c);
             gfx->fillRect(x + 8, y + 1, 8, 3, c);
