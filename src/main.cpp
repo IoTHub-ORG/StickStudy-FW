@@ -8,6 +8,7 @@
 #include "calc_app.h"
 #include "pomodoro_app.h"
 #include "settings_app.h"
+#include "ai_app.h"
 
 struct MenuItem {
     AppId id;
@@ -19,6 +20,7 @@ static const MenuItem MAIN_MENU[] = {
     { APP_OTA,      "OTA",      "Wi-Fi, Files & Tasks" },
     { APP_FILES,    "Files",    "Notes, Formulas, JPG" },
     { APP_ROUTINE,  "Routine",  "Daily Tasks & Check"  },
+    { APP_AI,       "AI",       "Voice Doubt Tutor"    },
     { APP_CALC,     "Calc",     "Grid Math Calculator" },
     { APP_POMODORO, "Pomodoro", "Focus Sprint Timer"   },
     { APP_CLOCK,    "Clock",    "Live Time & Saver"    },
@@ -133,6 +135,7 @@ void loop() {
             case APP_OTA:      appOtaRun();                break;
             case APP_FILES:    appFilesRun();              break;
             case APP_ROUTINE:  appRoutineRun();            break;
+            case APP_AI:       appAiRun();                 break;
             case APP_CALC:     appCalcRun();               break;
             case APP_POMODORO: appPomodoroRun();           break;
             case APP_CLOCK:    halEnterScreenSaver(false); break;
