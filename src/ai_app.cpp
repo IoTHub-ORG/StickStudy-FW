@@ -6,10 +6,12 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <driver/i2s.h>
+#include <esp_heap_caps.h>
 
 #define MIC_RATE      16000
 #define REC_PATH      "/rec.wav"
 #define MAX_REC_MS    8000
+#define MAX_HTTP_BODY 6144
 
 // =============================================================================
 // Universal URL Parser (supports https:// and http:// + auto-completes base URLs)
@@ -50,7 +52,6 @@ static bool parseEndpointUrl(String rawUrl, const char* defaultSuffix, ParsedUrl
 
     if (out.host.length() < 3) return false;
 
-    // Auto-complete if user pasted a base URL (e.g. .../v1 or .../openai/)
     if (defaultSuffix && defaultSuffix[0] != '\0') {
         String pLow = out.path;
         pLow.toLowerCase();
@@ -138,7 +139,7 @@ static String sanitizeAiText(const String& raw) {
 }
 
 // =============================================================================
-// JSON Helpers (null-safe string extractor & prompt escaper)
+// JSON Helpers (zero-copy C-buffer parser & prompt escaper)
 // =============================================================================
 static String jsonEscapeStr(const String& s) {
     String out;
@@ -155,54 +156,53 @@ static String jsonEscapeStr(const String& s) {
     return out;
 }
 
-static String extractJsonField(const String& json, const char* key) {
+static String extractJsonField(const char* json, const char* key) {
+    if (!json) return "";
     String pat = String("\"") + key + "\"";
-    int searchFrom = 0;
+    const char* p = json;
 
     while (true) {
-        int kPos = json.indexOf(pat, searchFrom);
-        if (kPos < 0) return "";
-        int colon = json.indexOf(':', kPos + pat.length());
-        if (colon < 0) return "";
+        const char* kPos = strstr(p, pat.c_str());
+        if (!kPos) return "";
+        const char* colon = strchr(kPos + pat.length(), ':');
+        if (!colon) return "";
 
-        size_t i = colon + 1;
-        while (i < json.length() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
-            i++;
-        }
-        if (i >= json.length()) return "";
+        const char* cur = colon + 1;
+        while (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n') cur++;
+        if (*cur == '\0') return "";
 
-        // Skip null/object/number values cleanly so we never read a later field by mistake
-        if (json[i] != '"') {
-            searchFrom = (int)i + 1;
+        if (*cur != '"') {
+            p = cur + 1;
             continue;
         }
 
         String out;
-        i++;
-        while (i < json.length()) {
-            char c = json[i];
-            if (c == '\\' && i + 1 < json.length()) {
-                char nxt = json[i + 1];
-                if (nxt == '"' || nxt == '\\' || nxt == '/') { out += nxt; i += 2; }
-                else if (nxt == 'n' || nxt == 'r') { out += '\n'; i += 2; }
-                else if (nxt == 't') { out += ' '; i += 2; }
-                else if (nxt == 'u' && i + 5 < json.length()) {
-                    String hex = json.substring(i + 2, i + 6);
-                    uint16_t cp = (uint16_t)strtol(hex.c_str(), nullptr, 16);
+        out.reserve(512);
+        cur++;
+        while (*cur != '\0') {
+            char c = *cur;
+            if (c == '\\' && *(cur + 1) != '\0') {
+                char nxt = *(cur + 1);
+                if (nxt == '"' || nxt == '\\' || nxt == '/') { out += nxt; cur += 2; }
+                else if (nxt == 'n' || nxt == 'r') { out += '\n'; cur += 2; }
+                else if (nxt == 't') { out += ' '; cur += 2; }
+                else if (nxt == 'u' && strlen(cur) >= 6) {
+                    char hex[5] = { cur[2], cur[3], cur[4], cur[5], '\0' };
+                    uint16_t cp = (uint16_t)strtol(hex, nullptr, 16);
                     if (cp >= 32 && cp <= 126) out += (char)cp;
                     else if (cp == 0x00B0) out += "deg";
                     else if (cp == 0x00B2) out += "^2";
                     else if (cp == 0x00D7) out += "*";
                     else if (cp == 0x2212 || cp == 0x2013) out += "-";
-                    i += 6;
+                    cur += 6;
                 } else {
-                    i += 2;
+                    cur += 2;
                 }
             } else if (c == '"') {
                 break;
             } else {
                 out += c;
-                i++;
+                cur++;
             }
         }
         return out;
@@ -467,15 +467,31 @@ static bool recordVoiceToWav(uint32_t& outDurationMs, String& outReason) {
 }
 
 // =============================================================================
-// Generic HTTP/HTTPS Body Reader (handles Content-Length & Chunked encoding)
+// Zero-Fragmentation HTTP/HTTPS Body Reader
+// Uses fixed PSRAM buffer (with internal SRAM fallback) — zero String reallocs!
 // =============================================================================
-static String readHttpBody(Client& client, int& outCode) {
+static char* allocResponseBuf(size_t size) {
+    char* buf = nullptr;
+    if (psramFound()) {
+        buf = (char*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!buf) {
+        buf = (char*)malloc(size);
+    }
+    if (buf) buf[0] = '\0';
+    return buf;
+}
+
+static size_t readHttpBodyToBuf(Client& client, int& outCode, char* outBuf, size_t maxBufSize) {
     outCode = 0;
+    if (!outBuf || maxBufSize < 2) return 0;
+    outBuf[0] = '\0';
+
     uint32_t t0 = millis();
     while (!client.available() && client.connected() && (millis() - t0) < 25000) {
         delay(15);
     }
-    if (!client.available()) return "";
+    if (!client.available()) return 0;
 
     String statusLine = client.readStringUntil('\n');
     int sp1 = statusLine.indexOf(' ');
@@ -493,8 +509,8 @@ static String readHttpBody(Client& client, int& outCode) {
         }
     }
 
-    String body;
-    body.reserve(2048);
+    size_t written = 0;
+    size_t cap = maxBufSize - 1;
 
     if (isChunked) {
         while (client.connected() || client.available()) {
@@ -507,16 +523,18 @@ static String readHttpBody(Client& client, int& outCode) {
             if (chunkLen <= 0) break;
 
             long rem = chunkLen;
-            uint8_t buf[256];
+            uint8_t tmp[256];
             while (rem > 0) {
                 uint32_t wt = millis();
                 while (!client.available() && client.connected() && (millis() - wt) < 6000) delay(5);
                 if (!client.available()) break;
-                int toRead = (rem > (long)sizeof(buf)) ? sizeof(buf) : (int)rem;
-                int got = client.read(buf, toRead);
+                int toRead = (rem > (long)sizeof(tmp)) ? sizeof(tmp) : (int)rem;
+                int got = client.read(tmp, toRead);
                 if (got <= 0) break;
-                if (body.length() < 16000) {
-                    for (int k = 0; k < got; k++) body += (char)buf[k];
+                if (written < cap) {
+                    size_t copyLen = min((size_t)got, cap - written);
+                    memcpy(outBuf + written, tmp, copyLen);
+                    written += copyLen;
                 }
                 rem -= got;
             }
@@ -524,16 +542,22 @@ static String readHttpBody(Client& client, int& outCode) {
         }
     } else {
         uint32_t wt = millis();
+        uint8_t tmp[256];
         while ((client.connected() || client.available()) && (millis() - wt) < 10000) {
             while (client.available()) {
                 wt = millis();
-                char c = (char)client.read();
-                if (body.length() < 16000) body += c;
+                int got = client.read(tmp, sizeof(tmp));
+                if (got > 0 && written < cap) {
+                    size_t copyLen = min((size_t)got, cap - written);
+                    memcpy(outBuf + written, tmp, copyLen);
+                    written += copyLen;
+                }
             }
             delay(5);
         }
     }
-    return body;
+    outBuf[written] = '\0';
+    return written;
 }
 
 // =============================================================================
@@ -550,76 +574,89 @@ static bool transcribeWavCustom(String& outTranscript, String& outErr) {
     if (!wav) { outErr = "No audio file"; return false; }
     size_t wavSize = wav.size();
 
-    WiFiClientSecure tlsClient;
-    WiFiClient plainClient;
-    Client* client = nullptr;
-
-    if (u.isHttps) {
-        tlsClient.setInsecure();
-        tlsClient.setTimeout(25);
-        if (!tlsClient.connect(u.host.c_str(), u.port)) {
-            wav.close();
-            outErr = "STT TLS failed";
-            return false;
-        }
-        client = &tlsClient;
-    } else {
-        plainClient.setTimeout(25);
-        if (!plainClient.connect(u.host.c_str(), u.port)) {
-            wav.close();
-            outErr = "STT connect fail";
-            return false;
-        }
-        client = &plainClient;
+    char* respBuf = allocResponseBuf(MAX_HTTP_BODY);
+    if (!respBuf) {
+        wav.close();
+        outErr = "Low RAM";
+        return false;
     }
-
-    String modelName = cfg.sttModel.length() ? cfg.sttModel : "whisper-large-v3-turbo";
-    const String boundary = "----StickStudyBoundary9876";
-    String head =
-        "--" + boundary + "\r\n"
-        "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
-        modelName + "\r\n"
-        "--" + boundary + "\r\n"
-        "Content-Disposition: form-data; name=\"response_format\"\r\n\r\n"
-        "json\r\n"
-        "--" + boundary + "\r\n"
-        "Content-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n"
-        "Content-Type: audio/wav\r\n\r\n";
-
-    String tail = "\r\n--" + boundary + "--\r\n";
-    size_t totalLen = head.length() + wavSize + tail.length();
-
-    client->print("POST " + u.path + " HTTP/1.1\r\n");
-    client->print("Host: " + u.host + "\r\n");
-    if (cfg.sttKey.length() > 0) {
-        client->print("Authorization: Bearer " + cfg.sttKey + "\r\n");
-    }
-    client->print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
-    client->print("Content-Length: " + String(totalLen) + "\r\n");
-    client->print("Connection: close\r\n\r\n");
-    client->print(head);
-
-    uint8_t chunk[1024];
-    while (wav.available()) {
-        size_t n = wav.read(chunk, sizeof(chunk));
-        if (n > 0) client->write(chunk, n);
-    }
-    wav.close();
-    client->print(tail);
 
     int code = 0;
-    String body = readHttpBody(*client, code);
-    client->stop();
+    {
+        WiFiClientSecure tlsClient;
+        WiFiClient plainClient;
+        Client* client = nullptr;
+
+        if (u.isHttps) {
+            tlsClient.setInsecure();
+            tlsClient.setTimeout(25);
+            if (!tlsClient.connect(u.host.c_str(), u.port)) {
+                wav.close();
+                free(respBuf);
+                outErr = "STT TLS failed";
+                return false;
+            }
+            client = &tlsClient;
+        } else {
+            plainClient.setTimeout(25);
+            if (!plainClient.connect(u.host.c_str(), u.port)) {
+                wav.close();
+                free(respBuf);
+                outErr = "STT connect fail";
+                return false;
+            }
+            client = &plainClient;
+        }
+
+        String modelName = cfg.sttModel.length() ? cfg.sttModel : "whisper-large-v3-turbo";
+        const String boundary = "----StickStudyBoundary9876";
+        String head =
+            "--" + boundary + "\r\n"
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
+            modelName + "\r\n"
+            "--" + boundary + "\r\n"
+            "Content-Disposition: form-data; name=\"response_format\"\r\n\r\n"
+            "json\r\n"
+            "--" + boundary + "\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n";
+
+        String tail = "\r\n--" + boundary + "--\r\n";
+        size_t totalLen = head.length() + wavSize + tail.length();
+
+        client->print("POST " + u.path + " HTTP/1.1\r\n");
+        client->print("Host: " + u.host + "\r\n");
+        if (cfg.sttKey.length() > 0) {
+            client->print("Authorization: Bearer " + cfg.sttKey + "\r\n");
+        }
+        client->print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
+        client->print("Content-Length: " + String(totalLen) + "\r\n");
+        client->print("Connection: close\r\n\r\n");
+        client->print(head);
+
+        uint8_t chunk[1024];
+        while (wav.available()) {
+            size_t n = wav.read(chunk, sizeof(chunk));
+            if (n > 0) client->write(chunk, n);
+        }
+        wav.close();
+        client->print(tail);
+
+        readHttpBodyToBuf(*client, code, respBuf, MAX_HTTP_BODY);
+        client->stop();
+    } // <-- tlsClient destroyed here, freeing ~45 KB internal SRAM before parsing!
 
     if (code != 200) {
-        String msg = extractJsonField(body, "message");
+        String msg = extractJsonField(respBuf, "message");
+        free(respBuf);
         outErr = (code == 401 || code == 403) ? "Bad STT Key" :
                  (code == 429) ? "STT Quota (429)" :
                  (msg.length() ? msg.substring(0, 24) : ("STT HTTP " + String(code)));
         return false;
     }
 
-    outTranscript = extractJsonField(body, "text");
+    outTranscript = extractJsonField(respBuf, "text");
+    free(respBuf);
     outTranscript.trim();
     if (outTranscript.length() == 0) {
         outErr = "No speech heard";
@@ -630,69 +667,85 @@ static bool transcribeWavCustom(String& outTranscript, String& outErr) {
 
 // =============================================================================
 // Step 2: Universal OpenAI-Compatible LLM (uses cfg.llmUrl, cfg.llmKey, cfg.llmModel)
-// Auto-handles reasoning models and retries cleanly if an endpoint rejects reasoning_effort.
+// Destroys TLS socket before parsing JSON to prevent ESP32 heap exhaustion.
 // =============================================================================
 static bool sendLlmOnce(const ParsedUrl& u, const String& question, bool includeReasoningEffort,
-                        String& outReply, int& outCode, String& outBody) {
-    WiFiClientSecure tlsClient;
-    WiFiClient plainClient;
-    Client* client = nullptr;
+                        String& outReply, int& outCode, String& outErrMsg) {
+    char* respBuf = allocResponseBuf(MAX_HTTP_BODY);
+    if (!respBuf) {
+        outCode = -2;
+        return false;
+    }
 
-    if (u.isHttps) {
-        tlsClient.setInsecure();
-        tlsClient.setTimeout(25);
-        if (!tlsClient.connect(u.host.c_str(), u.port)) {
-            outCode = -1;
-            return false;
+    {
+        WiFiClientSecure tlsClient;
+        WiFiClient plainClient;
+        Client* client = nullptr;
+
+        if (u.isHttps) {
+            tlsClient.setInsecure();
+            tlsClient.setTimeout(25);
+            if (!tlsClient.connect(u.host.c_str(), u.port)) {
+                free(respBuf);
+                outCode = -1;
+                return false;
+            }
+            client = &tlsClient;
+        } else {
+            plainClient.setTimeout(25);
+            if (!plainClient.connect(u.host.c_str(), u.port)) {
+                free(respBuf);
+                outCode = -1;
+                return false;
+            }
+            client = &plainClient;
         }
-        client = &tlsClient;
-    } else {
-        plainClient.setTimeout(25);
-        if (!plainClient.connect(u.host.c_str(), u.port)) {
-            outCode = -1;
-            return false;
+
+        String sysPrompt =
+            "You are a clear, accurate pocket study tutor on a 160x82 screen. "
+            "Answer in plain ASCII under 110 words. "
+            "Do not use markdown bold, headers, LaTeX dollars, or emojis.";
+
+        String modelName = cfg.llmModel.length() ? cfg.llmModel : "openai/gpt-oss-20b";
+        String payload = "{\"model\":\"" + jsonEscapeStr(modelName) + "\",";
+        if (includeReasoningEffort) {
+            payload += "\"reasoning_effort\":\"low\",";
         }
-        client = &plainClient;
-    }
+        payload += "\"messages\":["
+                   "{\"role\":\"system\",\"content\":\"" + jsonEscapeStr(sysPrompt) + "\"},"
+                   "{\"role\":\"user\",\"content\":\"" + jsonEscapeStr(question) + "\"}"
+                   "],\"max_tokens\":420,\"temperature\":0.4}";
 
-    String sysPrompt =
-        "You are a clear, thorough pocket study tutor on a 160x82 screen. "
-        "Explain concepts accurately in plain ASCII (up to 180 words if asked for detail). "
-        "Do not use markdown bold, headers, LaTeX dollars, or emojis.";
+        client->print("POST " + u.path + " HTTP/1.1\r\n");
+        client->print("Host: " + u.host + "\r\n");
+        if (cfg.llmKey.length() > 0) {
+            client->print("Authorization: Bearer " + cfg.llmKey + "\r\n");
+        }
+        client->print("Content-Type: application/json\r\n");
+        if (u.host.indexOf("openrouter.ai") >= 0) {
+            client->print("HTTP-Referer: https://github.com/StickStudy-FW\r\n");
+            client->print("X-Title: StickStudy\r\n");
+        }
+        client->print("Content-Length: " + String(payload.length()) + "\r\n");
+        client->print("Connection: close\r\n\r\n");
+        client->print(payload);
+        payload = ""; // Free request payload before reading response
 
-    String modelName = cfg.llmModel.length() ? cfg.llmModel : "openai/gpt-oss-20b";
-    String payload = "{\"model\":\"" + jsonEscapeStr(modelName) + "\",";
-    if (includeReasoningEffort) {
-        payload += "\"reasoning_effort\":\"low\",";
-    }
-    payload += "\"messages\":["
-               "{\"role\":\"system\",\"content\":\"" + jsonEscapeStr(sysPrompt) + "\"},"
-               "{\"role\":\"user\",\"content\":\"" + jsonEscapeStr(question) + "\"}"
-               "],\"max_tokens\":900,\"temperature\":0.4}";
+        readHttpBodyToBuf(*client, outCode, respBuf, MAX_HTTP_BODY);
+        client->stop();
+    } // <-- tlsClient destroyed here, freeing all TLS heap before JSON extraction!
 
-    client->print("POST " + u.path + " HTTP/1.1\r\n");
-    client->print("Host: " + u.host + "\r\n");
-    if (cfg.llmKey.length() > 0) {
-        client->print("Authorization: Bearer " + cfg.llmKey + "\r\n");
-    }
-    client->print("Content-Type: application/json\r\n");
-    if (u.host.indexOf("openrouter.ai") >= 0) {
-        client->print("HTTP-Referer: https://github.com/StickStudy-FW\r\n");
-        client->print("X-Title: StickStudy\r\n");
-    }
-    client->print("Content-Length: " + String(payload.length()) + "\r\n");
-    client->print("Connection: close\r\n\r\n");
-    client->print(payload);
-
-    outBody = readHttpBody(*client, outCode);
-    client->stop();
-
+    bool ok = false;
     if (outCode == 200) {
-        outReply = extractJsonField(outBody, "content");
+        outReply = extractJsonField(respBuf, "content");
         outReply.trim();
-        return (outReply.length() > 0);
+        ok = (outReply.length() > 0);
+    } else {
+        outErrMsg = extractJsonField(respBuf, "message");
     }
-    return false;
+
+    free(respBuf);
+    return ok;
 }
 
 static bool askAiTutorCustom(const String& question, String& outReply, String& outErr) {
@@ -702,22 +755,25 @@ static bool askAiTutorCustom(const String& question, String& outReply, String& o
         return false;
     }
 
+    // Only send reasoning_effort for OpenAI reasoning / gpt-oss models (not Gemini)
     String mLow = cfg.llmModel;
     mLow.toLowerCase();
-    bool tryReasoning = (mLow.indexOf("gpt-oss") >= 0 || mLow.indexOf("gemini-") >= 0 ||
+    bool tryReasoning = (mLow.indexOf("gpt-oss") >= 0 ||
                          mLow.startsWith("o1") || mLow.startsWith("o3") || mLow.startsWith("o4"));
 
     int code = 0;
-    String body;
-    bool ok = sendLlmOnce(u, question, tryReasoning, outReply, code, body);
+    String errMsg;
+    bool ok = sendLlmOnce(u, question, tryReasoning, outReply, code, errMsg);
 
     if (!ok && tryReasoning && code == 400) {
-        ok = sendLlmOnce(u, question, false, outReply, code, body);
+        ok = sendLlmOnce(u, question, false, outReply, code, errMsg);
     }
 
     if (ok) return true;
 
-    if (code == -1) {
+    if (code == -2) {
+        outErr = "Low RAM";
+    } else if (code == -1) {
         outErr = "LLM connect fail";
     } else if (code == 200) {
         outErr = "Empty AI reply";
@@ -726,8 +782,7 @@ static bool askAiTutorCustom(const String& question, String& outReply, String& o
     } else if (code == 429) {
         outErr = "LLM Quota (429)";
     } else {
-        String msg = extractJsonField(body, "message");
-        outErr = msg.length() ? msg.substring(0, 24) : ("AI HTTP " + String(code));
+        outErr = errMsg.length() ? errMsg.substring(0, 24) : ("AI HTTP " + String(code));
     }
     return false;
 }
