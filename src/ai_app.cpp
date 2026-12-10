@@ -6,9 +6,6 @@
 #include <WiFiClientSecure.h>
 #include <driver/i2s.h>
 
-// M5StickC Plus2 onboard SPM1423 PDM microphone pins
-#define PIN_MIC_CLK   0
-#define PIN_MIC_DATA  34
 #define MIC_RATE      16000
 #define REC_PATH      "/rec.wav"
 #define MAX_REC_MS    8000
@@ -146,8 +143,146 @@ static String extractJsonField(const String& json, const char* key) {
 }
 
 // =============================================================================
-// Onboard SPM1423 PDM Mic Recorder -> LittleFS (/rec.wav)
-// Streams directly to Flash and uninstalls I2S immediately so TLS has full RAM.
+// Shared Configurable PDM I2S Driver Init & Warmup
+// Uses Settings -> Microphone parameters (pins, gain, channel slot, DSR, gate)
+// =============================================================================
+static bool micDriverStart(int& outActiveSlot, int32_t& outDcOffset) {
+    i2s_config_t i2s_cfg = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM),
+        .sample_rate = MIC_RATE,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 6,
+        .dma_buf_len = 256,
+        .use_apll = false,
+        .tx_desc_auto_clear = false,
+        .fixed_mclk = 0
+    };
+
+    i2s_pin_config_t pin_cfg = {
+        .mck_io_num = I2S_PIN_NO_CHANGE,
+        .bck_io_num = I2S_PIN_NO_CHANGE,
+        .ws_io_num = (int)cfg.micClkPin,
+        .data_out_num = I2S_PIN_NO_CHANGE,
+        .data_in_num = (int)cfg.micDataPin
+    };
+
+    if (i2s_driver_install(I2S_NUM_0, &i2s_cfg, 0, nullptr) != ESP_OK) {
+        return false;
+    }
+    if (i2s_set_pin(I2S_NUM_0, &pin_cfg) != ESP_OK) {
+        i2s_driver_uninstall(I2S_NUM_0);
+        return false;
+    }
+    i2s_set_pdm_rx_down_sample(I2S_NUM_0, cfg.micDsr16 ? I2S_PDM_DSR_16S : I2S_PDM_DSR_8S);
+
+    // Warm up PDM mic (~200 ms) and auto-lock onto active slot if set to Auto
+    int16_t stereoBuf[512];
+    size_t bytesRead = 0;
+    uint64_t energy0 = 0, energy1 = 0;
+    int32_t prev0 = 0, prev1 = 0;
+
+    for (int k = 0; k < 12; k++) {
+        if (i2s_read(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesRead, 50) == ESP_OK && bytesRead > 0) {
+            int frames = bytesRead / 4;
+            if (k >= 6) {
+                for (int i = 0; i < frames; i++) {
+                    int32_t s0 = stereoBuf[i * 2];
+                    int32_t s1 = stereoBuf[i * 2 + 1];
+                    energy0 += (uint32_t)abs(s0 - prev0);
+                    energy1 += (uint32_t)abs(s1 - prev1);
+                    prev0 = s0;
+                    prev1 = s1;
+                }
+            }
+        }
+    }
+
+    if (cfg.micChannel == 1)      outActiveSlot = 0;
+    else if (cfg.micChannel == 2) outActiveSlot = 1;
+    else                          outActiveSlot = (energy1 > energy0) ? 1 : 0;
+
+    outDcOffset = (outActiveSlot == 0) ? prev0 : prev1;
+    return true;
+}
+
+// =============================================================================
+// Live Microphone VU Meter Test (callable directly from Settings -> Microphone)
+// =============================================================================
+void appAiMicTest() {
+    g_sleepInhibit = true;
+    int activeSlot = 0;
+    int32_t dcOffset = 0;
+
+    if (!micDriverStart(activeSlot, dcOffset)) {
+        uiDrawMessage("Mic Test", "I2S init failed!", "Check CLK/DATA pins", COL_RED);
+        delay(1400);
+        g_sleepInhibit = false;
+        return;
+    }
+
+    uint16_t bgMain = uiBg();
+    uint16_t prim = uiPrimary();
+    gfx->fillScreen(bgMain);
+    uiDrawHeader("Live Mic Test");
+    gfx->setTextSize(1);
+    gfx->setTextColor(uiText(), bgMain);
+    gfx->setCursor(6, 16);
+    gfx->printf("CLK:%u DAT:%u G:%ux %s",
+        cfg.micClkPin, cfg.micDataPin, cfg.micGain, cfg.micDsr16 ? "16S" : "8S");
+    gfx->drawRect(6, 30, 148, 12, uiSecondary());
+    uiDrawFooter("Speak now!  C:Exit");
+
+    int16_t stereoBuf[512];
+    size_t bytesRead = 0;
+    uint32_t maxSeen = 0;
+
+    while (true) {
+        if (i2s_read(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesRead, 40) == ESP_OK && bytesRead > 0) {
+            int frames = bytesRead / 4;
+            uint32_t peak = 0;
+            int32_t gain = (cfg.micGain < 1) ? 1 : cfg.micGain;
+
+            for (int i = 0; i < frames; i++) {
+                int32_t raw = stereoBuf[i * 2 + activeSlot];
+                dcOffset = (dcOffset * 63 + raw) >> 6;
+                int32_t val = (raw - dcOffset) * gain;
+                if (val > 32767) val = 32767;
+                if (val < -32768) val = -32768;
+                uint32_t av = (val < 0) ? -val : val;
+                if (av > peak) peak = av;
+            }
+            if (peak > maxSeen) maxSeen = peak;
+
+            int barW = (int)((peak * 144) / 30000);
+            if (barW > 144) barW = 144;
+            uint16_t barCol = (peak > 28000) ? COL_RED : (peak >= cfg.micMinPeak ? COL_GREEN : prim);
+            gfx->fillRect(8, 32, barW, 8, barCol);
+            gfx->fillRect(8 + barW, 32, 144 - barW, 8, bgMain);
+
+            gfx->setTextColor(COL_GRAY, bgMain);
+            gfx->setCursor(6, 48);
+            gfx->printf("Slot:%d Peak:%5lu     ", activeSlot, (unsigned long)peak);
+            gfx->setCursor(6, 59);
+            gfx->printf("Max:%5lu Gate:%u    ", (unsigned long)maxSeen, cfg.micMinPeak);
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_C_SHORT || ev == BTN_C_LONG || ev == BTN_A_SHORT) {
+            break;
+        }
+        delay(5);
+    }
+
+    i2s_driver_uninstall(I2S_NUM_0);
+    g_sleepInhibit = false;
+    halResetIdleTimer();
+}
+
+// =============================================================================
+// Voice Recorder -> LittleFS (/rec.wav)
 // =============================================================================
 static void writeWavHeader(File& f, uint32_t dataBytes) {
     uint32_t fileSize = dataBytes + 36;
@@ -175,43 +310,24 @@ static void writeWavHeader(File& f, uint32_t dataBytes) {
     f.write((const uint8_t*)&dataBytes, 4);
 }
 
-static bool recordVoiceToWav(uint32_t& outDurationMs) {
+static bool recordVoiceToWav(uint32_t& outDurationMs, String& outReason) {
     outDurationMs = 0;
+    outReason = "";
     if (LittleFS.exists(REC_PATH)) LittleFS.remove(REC_PATH);
 
     File wav = LittleFS.open(REC_PATH, "w");
-    if (!wav) return false;
+    if (!wav) { outReason = "FS write failed"; return false; }
     uint8_t blankHdr[44] = {0};
     wav.write(blankHdr, 44);
 
-    i2s_config_t i2s_cfg = {
-        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM),
-        .sample_rate = MIC_RATE,
-        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-        .channel_format = I2S_CHANNEL_FMT_ONLY_RIGHT,
-        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 6,
-        .dma_buf_len = 256,
-        .use_apll = false,
-        .tx_desc_auto_clear = false,
-        .fixed_mclk = 0
-    };
-
-    i2s_pin_config_t pin_cfg = {
-        .mck_io_num = I2S_PIN_NO_CHANGE,
-        .bck_io_num = I2S_PIN_NO_CHANGE,
-        .ws_io_num = PIN_MIC_CLK,
-        .data_out_num = I2S_PIN_NO_CHANGE,
-        .data_in_num = PIN_MIC_DATA
-    };
-
-    if (i2s_driver_install(I2S_NUM_0, &i2s_cfg, 0, nullptr) != ESP_OK) {
+    int activeSlot = 0;
+    int32_t dcOffset = 0;
+    if (!micDriverStart(activeSlot, dcOffset)) {
         wav.close();
+        LittleFS.remove(REC_PATH);
+        outReason = "I2S pin error";
         return false;
     }
-    i2s_set_pin(I2S_NUM_0, &pin_cfg);
-    i2s_set_clk(I2S_NUM_0, MIC_RATE, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_MONO);
 
     uint16_t bgMain = uiBg();
     uint16_t prim = uiPrimary();
@@ -219,50 +335,50 @@ static bool recordVoiceToWav(uint32_t& outDurationMs) {
     uiDrawHeader("Listening...");
     gfx->setTextSize(1);
     gfx->setTextColor(COL_RED, bgMain);
-    gfx->setCursor(28, 20);
-    gfx->print("● RECORDING VOICE");
+    gfx->setCursor(26, 18);
+    gfx->print("* RECORDING VOICE");
     gfx->setTextColor(COL_GRAY, bgMain);
-    gfx->setCursor(18, 34);
+    gfx->setCursor(16, 30);
     gfx->print("Release Btn A to send");
-    gfx->drawRect(14, 52, 132, 10, uiSecondary());
+    gfx->drawRect(14, 46, 132, 10, uiSecondary());
 
-    // Flush initial PDM filter settle samples (~120 ms)
-    int16_t sampBuf[256];
+    int16_t stereoBuf[512];
+    int16_t monoBuf[256];
     size_t bytesRead = 0;
-    for (int k = 0; k < 8; k++) {
-        i2s_read(I2S_NUM_0, sampBuf, sizeof(sampBuf), &bytesRead, 50);
-    }
-
-    int32_t dcOffset = 0;
-    bool dcInit = false;
+    int32_t gain = (cfg.micGain < 1) ? 1 : cfg.micGain;
     uint32_t totalDataBytes = 0;
+    uint32_t maxOverallPeak = 0;
     uint32_t startMs = millis();
 
     while (digitalRead(PIN_BTN_A) == LOW && (millis() - startMs) < MAX_REC_MS) {
-        if (i2s_read(I2S_NUM_0, sampBuf, sizeof(sampBuf), &bytesRead, 50) == ESP_OK && bytesRead > 0) {
-            int count = bytesRead / 2;
+        if (i2s_read(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesRead, 50) == ESP_OK && bytesRead > 0) {
+            int frames = bytesRead / 4;
             uint32_t peak = 0;
 
-            for (int i = 0; i < count; i++) {
-                int32_t raw = sampBuf[i];
-                if (!dcInit) { dcOffset = raw; dcInit = true; }
-                // Single-pole IIR DC-offset removal + 3x voice gain with soft clamp
+            for (int i = 0; i < frames; i++) {
+                int32_t raw = stereoBuf[i * 2 + activeSlot];
                 dcOffset = (dcOffset * 63 + raw) >> 6;
-                int32_t val = (raw - dcOffset) * 3;
+                int32_t val = (raw - dcOffset) * gain;
                 if (val > 32767) val = 32767;
                 if (val < -32768) val = -32768;
-                sampBuf[i] = (int16_t)val;
+                monoBuf[i] = (int16_t)val;
                 uint32_t av = (val < 0) ? -val : val;
                 if (av > peak) peak = av;
             }
+            if (peak > maxOverallPeak) maxOverallPeak = peak;
 
-            wav.write((const uint8_t*)sampBuf, count * 2);
-            totalDataBytes += count * 2;
+            wav.write((const uint8_t*)monoBuf, frames * 2);
+            totalDataBytes += frames * 2;
 
-            int barW = (int)((peak * 128) / 24000);
+            int barW = (int)((peak * 128) / 28000);
             if (barW > 128) barW = 128;
-            gfx->fillRect(16, 54, barW, 6, prim);
-            gfx->fillRect(16 + barW, 54, 128 - barW, 6, bgMain);
+            uint16_t barCol = (peak > 28000) ? COL_RED : prim;
+            gfx->fillRect(16, 48, barW, 6, barCol);
+            gfx->fillRect(16 + barW, 48, 128 - barW, 6, bgMain);
+
+            gfx->setTextColor(COL_GRAY, bgMain);
+            gfx->setCursor(14, 61);
+            gfx->printf("S%d G%ux Pk:%5lu  ", activeSlot, cfg.micGain, (unsigned long)peak);
         }
     }
 
@@ -272,6 +388,13 @@ static bool recordVoiceToWav(uint32_t& outDurationMs) {
     if (totalDataBytes < 6400) {
         wav.close();
         LittleFS.remove(REC_PATH);
+        outReason = "Hold Btn A longer";
+        return false;
+    }
+    if (cfg.micMinPeak > 0 && maxOverallPeak < cfg.micMinPeak) {
+        wav.close();
+        LittleFS.remove(REC_PATH);
+        outReason = "Too quiet (Pk:" + String(maxOverallPeak) + ")";
         return false;
     }
 
@@ -281,7 +404,7 @@ static bool recordVoiceToWav(uint32_t& outDurationMs) {
 }
 
 // =============================================================================
-// HTTPS Client Helper: Read HTTP body (handles Content-Length & Chunked encoding)
+// HTTPS Client Helper (Content-Length & Chunked transfer encoding)
 // =============================================================================
 static String readHttpBody(WiFiClientSecure& client, int& outCode) {
     outCode = 0;
@@ -673,9 +796,8 @@ void appAiRun() {
 
             gfx->setTextColor(COL_GRAY, bgMain);
             gfx->setCursor(6, 56);
-            String mShort = cfg.groqModel;
-            if (mShort.length() > 24) mShort = mShort.substring(0, 24);
-            gfx->print(mShort);
+            gfx->printf("Mic:%u/%u G:%ux %s",
+                cfg.micClkPin, cfg.micDataPin, cfg.micGain, cfg.micDsr16 ? "16S" : "8S");
 
             uiDrawFooter("Hold A:Talk  H-C:Exit");
         }
@@ -684,9 +806,10 @@ void appAiRun() {
             delay(40);
             if (digitalRead(PIN_BTN_A) == LOW) {
                 uint32_t dur = 0;
-                if (!recordVoiceToWav(dur)) {
-                    uiDrawMessage("Mic Error", "Too short or mic busy", "Hold Btn A while talking", COL_RED);
-                    delay(1200);
+                String recReason;
+                if (!recordVoiceToWav(dur, recReason)) {
+                    uiDrawMessage("Mic Notice", recReason.c_str(), "Tune in Settings>Mic", COL_YELLOW);
+                    delay(1400);
                     redraw = true;
                     continue;
                 }
@@ -695,7 +818,7 @@ void appAiRun() {
                 String transcript, err;
                 if (!groqTranscribeWav(transcript, err)) {
                     LittleFS.remove(REC_PATH);
-                    uiDrawMessage("STT Error", err.c_str(), "Try speaking closer", COL_RED);
+                    uiDrawMessage("STT Error", err.c_str(), "Check Settings>Mic", COL_RED);
                     delay(1600);
                     redraw = true;
                     continue;
