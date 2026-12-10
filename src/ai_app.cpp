@@ -446,7 +446,7 @@ static bool recordVoiceToWav(uint32_t& outDurationMs, String& outReason) {
     }
 
     outDurationMs = millis() - startMs;
-    i2s_driver_uninstall(I2S_NUM_0); // Free I2S DMA buffers before TLS
+    i2s_driver_uninstall(I2S_NUM_0);
 
     if (totalDataBytes < 6400) {
         wav.close();
@@ -468,7 +468,6 @@ static bool recordVoiceToWav(uint32_t& outDurationMs, String& outReason) {
 
 // =============================================================================
 // Zero-Fragmentation HTTP/HTTPS Body Reader
-// Uses fixed PSRAM buffer (with internal SRAM fallback) — zero String reallocs!
 // =============================================================================
 static char* allocResponseBuf(size_t size) {
     char* buf = nullptr;
@@ -644,7 +643,7 @@ static bool transcribeWavCustom(String& outTranscript, String& outErr) {
 
         readHttpBodyToBuf(*client, code, respBuf, MAX_HTTP_BODY);
         client->stop();
-    } // <-- tlsClient destroyed here, freeing ~45 KB internal SRAM before parsing!
+    }
 
     if (code != 200) {
         String msg = extractJsonField(respBuf, "message");
@@ -667,7 +666,6 @@ static bool transcribeWavCustom(String& outTranscript, String& outErr) {
 
 // =============================================================================
 // Step 2: Universal OpenAI-Compatible LLM (uses cfg.llmUrl, cfg.llmKey, cfg.llmModel)
-// Destroys TLS socket before parsing JSON to prevent ESP32 heap exhaustion.
 // =============================================================================
 static bool sendLlmOnce(const ParsedUrl& u, const String& question, bool includeReasoningEffort,
                         String& outReply, int& outCode, String& outErrMsg) {
@@ -729,11 +727,11 @@ static bool sendLlmOnce(const ParsedUrl& u, const String& question, bool include
         client->print("Content-Length: " + String(payload.length()) + "\r\n");
         client->print("Connection: close\r\n\r\n");
         client->print(payload);
-        payload = ""; // Free request payload before reading response
+        payload = "";
 
         readHttpBodyToBuf(*client, outCode, respBuf, MAX_HTTP_BODY);
         client->stop();
-    } // <-- tlsClient destroyed here, freeing all TLS heap before JSON extraction!
+    }
 
     bool ok = false;
     if (outCode == 200) {
@@ -755,7 +753,6 @@ static bool askAiTutorCustom(const String& question, String& outReply, String& o
         return false;
     }
 
-    // Only send reasoning_effort for OpenAI reasoning / gpt-oss models (not Gemini)
     String mLow = cfg.llmModel;
     mLow.toLowerCase();
     bool tryReasoning = (mLow.indexOf("gpt-oss") >= 0 ||
@@ -788,18 +785,21 @@ static bool askAiTutorCustom(const String& question, String& outReply, String& o
 }
 
 // =============================================================================
-// Paginated AI Answer Reader (1x/2x Font Zoom + Save Q&A to LittleFS)
+// Context-Preserving Paginated AI Reader
+// - 4 roomy lines at 1x (14px pitch) or 3 lines at 2x (19px pitch)
+// - Pressing Next Page carries the previous page's LAST line to the TOP line!
+// - Save Q&A directly into File Manager (/ai_...txt) with custom filename option
 // =============================================================================
-static std::vector<size_t> buildAiPages(const String& content, int cols, int rows) {
-    std::vector<size_t> starts;
-    starts.push_back(0);
+static std::vector<size_t> buildAiLines(const String& content, int cols) {
+    std::vector<size_t> lines;
     size_t pos = 0, len = content.length();
-    int row = 0;
 
     while (pos < len) {
+        lines.push_back(pos);
         size_t lineStart = pos;
         size_t lastSpace = (size_t)-1;
         int col = 0;
+
         while (pos < len && col < cols) {
             char c = content[pos];
             if (c == '\n') { pos++; break; }
@@ -807,35 +807,39 @@ static std::vector<size_t> buildAiPages(const String& content, int cols, int row
             pos++;
             col++;
         }
+
         if (col == cols && pos < len && content[pos] != '\n' && content[pos] != ' ' &&
             lastSpace != (size_t)-1 && lastSpace > lineStart) {
             pos = lastSpace + 1;
         } else {
             while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
-        row++;
-        if (row >= rows && pos < len) {
-            starts.push_back(pos);
-            row = 0;
-        }
     }
-    return starts;
+    if (lines.empty()) lines.push_back(0);
+    return lines;
 }
 
-static void renderAiPage(const String& content, size_t startOffset, uint8_t textSize, int cols, int rows) {
+static void renderAiLinesWindow(const String& content, const std::vector<size_t>& lines,
+                                int topLine, uint8_t textSize, int cols, int rows) {
     uint16_t bgMain = uiBg();
+    uint16_t txtCol = uiText();
+    uint16_t prim   = uiPrimary();
+
     gfx->fillRect(0, BODY_Y, SCREEN_W, BODY_H, bgMain);
     gfx->setTextSize(textSize);
-    gfx->setTextColor(uiText(), bgMain);
 
-    int linePitch = (textSize == 1) ? 11 : 19;
-    int yBase = BODY_Y + 3;
-    size_t pos = startOffset, len = content.length();
+    int linePitch = (textSize == 1) ? 14 : 19;
+    int yBase     = BODY_Y + 3;
+    size_t len    = content.length();
+    int totalLines = (int)lines.size();
+    int ansSplit  = content.indexOf("\n\nA:");
 
-    for (int row = 0; row < rows && pos < len; row++) {
-        size_t lineStart = pos;
+    for (int r = 0; r < rows && (topLine + r) < totalLines; r++) {
+        size_t lineStart = lines[topLine + r];
+        size_t pos = lineStart;
         size_t lastSpace = (size_t)-1;
         int col = 0;
+
         while (pos < len && col < cols) {
             char c = content[pos];
             if (c == '\n') { pos++; break; }
@@ -843,53 +847,101 @@ static void renderAiPage(const String& content, size_t startOffset, uint8_t text
             pos++;
             col++;
         }
+
         size_t lineEnd = pos;
         if (col == cols && pos < len && content[pos] != '\n' && content[pos] != ' ' &&
             lastSpace != (size_t)-1 && lastSpace > lineStart) {
             lineEnd = lastSpace;
-            pos = lastSpace + 1;
-        } else {
-            while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
+
         String line;
         for (size_t i = lineStart; i < lineEnd; i++) {
             if (content[i] != '\n') line += content[i];
         }
-        gfx->setCursor(4, yBase + row * linePitch);
+
+        bool isQuestionLine = (ansSplit >= 0 && (int)lineStart < ansSplit);
+        gfx->setTextColor(isQuestionLine ? prim : txtCol, bgMain);
+        gfx->setCursor(4, yBase + r * linePitch);
         gfx->print(line);
+    }
+
+    if (totalLines > rows) {
+        int trackH = BODY_H - 6;
+        int thumbH = max(6, (rows * trackH) / totalLines);
+        int maxTop = totalLines - rows;
+        int thumbY = BODY_Y + 3 + ((topLine * (trackH - thumbH)) / max(1, maxTop));
+        gfx->drawFastVLine(SCREEN_W - 2, BODY_Y + 3, trackH, uiSecondary());
+        gfx->fillRect(SCREEN_W - 3, thumbY, 2, thumbH, prim);
     }
 }
 
-static void saveAiNoteToFiles(const String& fullText) {
-    char fname[32];
-    snprintf(fname, sizeof(fname), "/ai_%lu.txt", (unsigned long)(millis() / 1000));
-    File f = LittleFS.open(fname, "w");
+static String makeAutoAiFilename(const String& question) {
+    String slug = "ai_";
+    for (size_t i = 0; i < question.length() && slug.length() < 16; i++) {
+        char c = question[i];
+        if (isalnum((unsigned char)c)) {
+            slug += (char)tolower((unsigned char)c);
+        } else if (c == ' ' && !slug.endsWith("_")) {
+            slug += '_';
+        }
+    }
+    if (slug.length() <= 3) {
+        char buf[20];
+        snprintf(buf, sizeof(buf), "ai_%lu", (unsigned long)(millis() / 1000));
+        slug = String(buf);
+    }
+    while (slug.endsWith("_")) slug.remove(slug.length() - 1);
+    slug += ".txt";
+    return slug;
+}
+
+static void saveAiNoteToFiles(const String& question, const String& fullText) {
+    String fname = makeAutoAiFilename(question);
+    if (!uiKeyboardInput("Save As", fname, false)) return;
+    fname.trim();
+    if (fname.length() == 0) fname = makeAutoAiFilename(question);
+    fname.replace("/", "_");
+    fname.replace("\\", "_");
+    if (!fname.endsWith(".txt")) fname += ".txt";
+    if (fname.length() > 28) fname = fname.substring(0, 24) + ".txt";
+
+    String fullPath = "/" + fname;
+    File f = LittleFS.open(fullPath, "w");
     if (f) {
         f.print(fullText);
         f.close();
-        halBeep(2000, 30);
-        uiDrawFooter("Saved to Files!");
-        delay(800);
+        halBeep(2000, 35);
+        uiDrawMessage("Saved to Files", fname.c_str(), "View in Files app", COL_GREEN);
+        delay(1000);
+    } else {
+        halBeep(400, 100);
+        uiDrawMessage("Save Failed", "Storage full?", "", COL_RED);
+        delay(1000);
     }
 }
 
 static void showAiResultViewer(const String& question, const String& reply) {
     String combined = sanitizeAiText("Q: " + question + "\n\nA: " + reply);
     uint8_t textSize = 1;
-    int cols = 25, rows = 5;
-    auto pages = buildAiPages(combined, cols, rows);
-    uint16_t totalPages = max((size_t)1, pages.size());
-    uint16_t curPage = 0;
+    int cols = 24, rows = 4; // 4 roomy lines at 14px pitch; 1 line carries over per page
+    auto lines = buildAiLines(combined, cols);
+    int topLine = 0;
     bool redraw = true;
 
     while (true) {
+        int totalLines = (int)lines.size();
+        int step = max(1, rows - 1); // Keep previous page's last line at top of next page
+        int totalPages = (totalLines <= rows) ? 1 : (1 + (totalLines - rows + step - 1) / step);
+        int curPage = (topLine == 0) ? 1 : (1 + (topLine + step - 1) / step);
+        if (curPage > totalPages) curPage = totalPages;
+
         if (redraw) {
             redraw = false;
             gfx->fillScreen(uiBg());
             uiDrawHeader("AI Tutor");
-            renderAiPage(combined, pages[curPage], textSize, cols, rows);
+            renderAiLinesWindow(combined, lines, topLine, textSize, cols, rows);
             char foot[32];
-            snprintf(foot, sizeof(foot), "P%u/%u A:%ux H-A:Save", curPage + 1, totalPages, textSize);
+            snprintf(foot, sizeof(foot), "P%d/%d A:%ux H-A:Save", curPage, totalPages, textSize);
             uiDrawFooter(foot);
         }
 
@@ -897,25 +949,32 @@ static void showAiResultViewer(const String& question, const String& reply) {
         if (ev == BTN_C_LONG) {
             return;
         } else if (ev == BTN_B_SHORT) {
-            if (curPage + 1 < totalPages) { curPage++; redraw = true; }
+            if (topLine + rows < totalLines) {
+                topLine += step;
+                if (topLine > totalLines - rows) topLine = totalLines - rows;
+                redraw = true;
+            }
         } else if (ev == BTN_C_SHORT) {
-            if (curPage > 0) { curPage--; redraw = true; }
+            if (topLine > 0) {
+                topLine -= step;
+                if (topLine < 0) topLine = 0;
+                redraw = true;
+            }
         } else if (ev == BTN_A_SHORT) {
-            size_t curOffset = pages[curPage];
+            size_t curOffset = lines[topLine];
             textSize = (textSize == 1) ? 2 : 1;
-            cols = (textSize == 1) ? 25 : 12;
-            rows = (textSize == 1) ? 5 : 3;
-            pages = buildAiPages(combined, cols, rows);
-            totalPages = max((size_t)1, pages.size());
-            curPage = 0;
-            for (uint16_t i = 0; i < totalPages; i++) {
-                if (pages[i] <= curOffset) curPage = i;
+            cols = (textSize == 1) ? 24 : 12;
+            rows = (textSize == 1) ? 4 : 3;
+            lines = buildAiLines(combined, cols);
+            topLine = 0;
+            for (int i = 0; i < (int)lines.size(); i++) {
+                if (lines[i] <= curOffset) topLine = i;
                 else break;
             }
             halBeep(1500, 15);
             redraw = true;
         } else if (ev == BTN_A_LONG) {
-            saveAiNoteToFiles(combined);
+            saveAiNoteToFiles(question, combined);
             redraw = true;
         }
         halCheckIdleAndSleep();
