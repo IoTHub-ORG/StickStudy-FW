@@ -244,6 +244,9 @@ void halInit() {
     ledcWrite(LEDC_CH_BUZ, 0);
 
     settingsLoad();
+     cfg.groqApiKey      = s_prefs.getString("aiKey", "");
+     cfg.groqModel       = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
+
     rtcReadFromHardware();
 
     g_fsReady = LittleFS.begin(true);
@@ -684,6 +687,16 @@ void settingsSaveWifi(const String& ssid, const String& pass) {
 void settingsClearWifi() {
     settingsSaveWifi("", "");
 }
+
+void settingsSaveAi(const String& key, const String& model) {
+    cfg.groqApiKey = key;
+    cfg.groqModel  = model.length() ? model : "openai/gpt-oss-20b";
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putString("aiKey", cfg.groqApiKey);
+    s_prefs.putString("aiMod", cfg.groqModel);
+    s_prefs.end();
+}
+
 
 void settingsResetDefaults() {
     s_prefs.begin("stickstudy", false);
