@@ -28,10 +28,12 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   body{margin:0;padding:12px;background:var(--bg);color:var(--txt);max-width:540px;margin:auto;}
   h1{font-size:1.25rem;margin:0 0 6px;color:var(--acc);display:flex;justify-content:space-between;align-items:center;}
   .badge{font-size:.75rem;background:#1c2735;padding:3px 8px;border-radius:12px;color:var(--txt);}
+  .pill{font-size:.7rem;padding:2px 7px;border-radius:10px;background:#1f2a38;color:var(--mut);float:right;}
+  .pill.set{background:#122b1a;color:var(--ok);}
   .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;}
   h2{font-size:.95rem;margin:0 0 8px;color:var(--acc);}
-  label{display:block;font-size:.8rem;color:var(--mut);margin:6px 0 3px;}
-  input,textarea,select,button{width:100%;padding:9px 10px;border-radius:7px;border:1px solid var(--border);background:#0d131a;color:var(--txt);font-size:.9rem;}
+  label{display:block;font-size:.78rem;color:var(--mut);margin:6px 0 3px;}
+  input,textarea,select,button{width:100%;padding:9px 10px;border-radius:7px;border:1px solid var(--border);background:#0d131a;color:var(--txt);font-size:.88rem;}
   textarea{min-height:90px;resize:vertical;font-family:monospace;}
   button{background:var(--acc);color:#000;font-weight:700;border:none;margin-top:8px;cursor:pointer;}
   button.sec{background:#1f2a38;color:var(--txt);border:1px solid var(--border);}
@@ -51,11 +53,12 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   .ok{background:#122b1a;color:var(--ok);border:1px solid #235332;}
   .err{background:#2d1417;color:var(--err);border:1px solid #5c2227;}
   canvas{display:block;max-width:100%;margin:8px auto;border:1px solid var(--border);border-radius:4px;background:#000;}
-  .hint{font-size:.75rem;color:var(--mut);margin-top:4px;line-height:1.35;}
+  .hint{font-size:.74rem;color:var(--mut);margin-top:4px;line-height:1.35;}
+  hr{border:none;border-top:1px solid var(--border);margin:12px 0;}
 </style>
 </head>
 <body>
-<h1>StickStudy v2 <span class="badge" id="bat">--%</span></h1>
+<h1>StickStudy v2.2 <span class="badge" id="bat">--%</span></h1>
 <div id="status"></div>
 
 <div class="card">
@@ -67,17 +70,60 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class="card">
-  <h2>0. AI Key &amp; GitHub Auto-Update URL</h2>
+  <h2>0A. Speech-to-Text (STT) Provider <span class="pill" id="sttBadge">Key: --</span></h2>
+  <label>Quick Preset (auto-fills URL &amp; Model)</label>
+  <select id="sttPreset" onchange="applySttPreset()">
+    <option value="">-- Choose Preset or Edit Manually --</option>
+    <option value="groq_turbo">Groq: whisper-large-v3-turbo (Free)</option>
+    <option value="groq_v3">Groq: whisper-large-v3 (Free)</option>
+    <option value="openai">OpenAI: whisper-1</option>
+    <option value="local">Local LAN Whisper (HTTP)</option>
+  </select>
+  <label>STT Endpoint URL (OpenAI-compatible)</label>
+  <input id="sttUrl" placeholder="https://api.groq.com/openai/v1/audio/transcriptions">
   <div class="row">
-    <input id="aiKey" type="password" placeholder="Paste gsk_... key here">
-    <select id="aiMod" style="max-width:170px;">
-      <option value="openai/gpt-oss-20b">gpt-oss-20b (Fast)</option>
-      <option value="openai/gpt-oss-120b">gpt-oss-120b (Deep)</option>
-    </select>
+    <div>
+      <label>STT Model</label>
+      <input id="sttMod" placeholder="whisper-large-v3-turbo">
+    </div>
+    <div>
+      <label>STT API Key (blank = keep)</label>
+      <input id="sttKey" type="password" placeholder="Paste STT API key">
+    </div>
   </div>
-  <button onclick="saveAi()">Save AI Key to Device</button>
-  <div class="hint" id="aiState">Stored privately in device NVS (never in GitHub).</div>
-  <label style="margin-top:8px;">GitHub Latest Release .bin URL</label>
+  <button onclick="saveStt()">Save STT Provider</button>
+
+  <hr>
+
+  <h2>0B. Text Generation (LLM) Provider <span class="pill" id="llmBadge">Key: --</span></h2>
+  <label>Quick Preset (auto-fills URL &amp; Model)</label>
+  <select id="llmPreset" onchange="applyLlmPreset()">
+    <option value="">-- Choose Preset or Edit Manually --</option>
+    <option value="gemini_flash">Google Gemini: gemini-3.8-flash (Free)</option>
+    <option value="groq_20b">Groq: openai/gpt-oss-20b (Free)</option>
+    <option value="groq_120b">Groq: openai/gpt-oss-120b (Free)</option>
+    <option value="groq_qwen">Groq: qwen/qwen3.8-27b (Free)</option>
+    <option value="openrouter">OpenRouter: Free Model (:free)</option>
+    <option value="local">Local LAN Ollama / LM Studio</option>
+  </select>
+  <label>LLM Endpoint URL (OpenAI-compatible)</label>
+  <input id="llmUrl" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions">
+  <div class="row">
+    <div>
+      <label>LLM Model ID</label>
+      <input id="llmMod" placeholder="gemini-3.8-flash">
+    </div>
+    <div>
+      <label>LLM API Key (blank = keep)</label>
+      <input id="llmKey" type="password" placeholder="Paste LLM API key">
+    </div>
+  </div>
+  <button onclick="saveLlm()">Save Text AI Provider</button>
+  <div class="hint">Keys are stored privately in device NVS and never exposed back to the browser. You can mix any OpenAI-compatible STT and LLM provider freely.</div>
+
+  <hr>
+
+  <label>GitHub Auto-OTA Latest Release .bin URL</label>
   <input id="otaUrl" placeholder="https://github.com/USER/REPO/releases/latest/download/StickStudy-m5stack-cplus2-M5Launcher.bin">
   <button class="sec" onclick="saveOtaUrl()">Save GitHub Update URL</button>
 </div>
@@ -176,20 +222,69 @@ function toast(msg, isErr){
   setTimeout(()=>{ el.style.display='none'; }, 4000);
 }
 
-async function saveAi(){
-  const key = document.getElementById('aiKey').value.trim();
-  const mod = document.getElementById('aiMod').value;
-  if(!key.startsWith('gsk_')){ toast('Key must start with gsk_', true); return; }
-  await fetch('/api/ai?key=' + encodeURIComponent(key) + '&model=' + encodeURIComponent(mod), {method:'POST'});
-  document.getElementById('aiKey').value = '';
-  document.getElementById('aiState').textContent = 'Saved! Active model: ' + mod;
-  toast('Groq AI Key saved to StickC');
+function applySttPreset(){
+  const p = document.getElementById('sttPreset').value;
+  const presets = {
+    groq_turbo: ['https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo'],
+    groq_v3:    ['https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3'],
+    openai:     ['https://api.openai.com/v1/audio/transcriptions', 'whisper-1'],
+    local:      ['http://192.168.1.100:8000/v1/audio/transcriptions', 'whisper-1']
+  };
+  if(presets[p]){
+    document.getElementById('sttUrl').value = presets[p][0];
+    document.getElementById('sttMod').value = presets[p][1];
+  }
+}
+
+function applyLlmPreset(){
+  const p = document.getElementById('llmPreset').value;
+  const presets = {
+    gemini_flash: ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemini-3.8-flash'],
+    groq_20b:     ['https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-20b'],
+    groq_120b:    ['https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b'],
+    groq_qwen:    ['https://api.groq.com/openai/v1/chat/completions', 'qwen/qwen3.8-27b'],
+    openrouter:   ['https://openrouter.ai/api/v1/chat/completions', 'google/gemma-4-31b-it:free'],
+    local:        ['http://192.168.1.100:11434/v1/chat/completions', 'llama3.2']
+  };
+  if(presets[p]){
+    document.getElementById('llmUrl').value = presets[p][0];
+    document.getElementById('llmMod').value = presets[p][1];
+  }
+}
+
+async function saveStt(){
+  const url = document.getElementById('sttUrl').value.trim();
+  const mod = document.getElementById('sttMod').value.trim();
+  const key = document.getElementById('sttKey').value.trim();
+  if(!url.startsWith('http')){ toast('STT URL must start with http:// or https://', true); return; }
+  if(!mod){ toast('Enter an STT model name', true); return; }
+  const body = new URLSearchParams({ url, model: mod, key });
+  const r = await fetch('/api/stt', { method:'POST', body });
+  if(!r.ok){ toast('Failed to save STT', true); return; }
+  document.getElementById('sttKey').value = '';
+  toast('STT provider saved to NVS!');
+  loadStatus();
+}
+
+async function saveLlm(){
+  const url = document.getElementById('llmUrl').value.trim();
+  const mod = document.getElementById('llmMod').value.trim();
+  const key = document.getElementById('llmKey').value.trim();
+  if(!url.startsWith('http')){ toast('LLM URL must start with http:// or https://', true); return; }
+  if(!mod){ toast('Enter an LLM model ID', true); return; }
+  const body = new URLSearchParams({ url, model: mod, key });
+  const r = await fetch('/api/llm', { method:'POST', body });
+  if(!r.ok){ toast('Failed to save LLM', true); return; }
+  document.getElementById('llmKey').value = '';
+  toast('Text AI provider saved to NVS!');
+  loadStatus();
 }
 
 async function saveOtaUrl(){
   const u = document.getElementById('otaUrl').value.trim();
   if(!u.startsWith('http')){ toast('Enter valid https:// URL', true); return; }
-  await fetch('/api/otaurl?url=' + encodeURIComponent(u), {method:'POST'});
+  const body = new URLSearchParams({ url: u });
+  await fetch('/api/otaurl', { method:'POST', body });
   toast('GitHub OTA URL saved!');
 }
 
@@ -210,9 +305,20 @@ async function loadStatus(){
     const pct = d.total ? Math.min(100, (d.used*100/d.total)).toFixed(1) : 0;
     document.getElementById('fsText').textContent = usedKB + ' / ' + totKB + ' KB (' + pct + '%)';
     document.getElementById('fsBar').style.width = pct + '%';
-    if(d.otaUrl && !document.getElementById('otaUrl').value){
-      document.getElementById('otaUrl').value = d.otaUrl;
-    }
+
+    if(d.sttUrl && !document.getElementById('sttUrl').value) document.getElementById('sttUrl').value = d.sttUrl;
+    if(d.sttModel && !document.getElementById('sttMod').value) document.getElementById('sttMod').value = d.sttModel;
+    const sb = document.getElementById('sttBadge');
+    sb.textContent = d.hasSttKey ? 'Key: Saved' : 'Key: Not set';
+    sb.className = 'pill' + (d.hasSttKey ? ' set' : '');
+
+    if(d.llmUrl && !document.getElementById('llmUrl').value) document.getElementById('llmUrl').value = d.llmUrl;
+    if(d.llmModel && !document.getElementById('llmMod').value) document.getElementById('llmMod').value = d.llmModel;
+    const lb = document.getElementById('llmBadge');
+    lb.textContent = d.hasLlmKey ? 'Key: Saved' : 'Key: Not set';
+    lb.className = 'pill' + (d.hasLlmKey ? ' set' : '');
+
+    if(d.otaUrl && !document.getElementById('otaUrl').value) document.getElementById('otaUrl').value = d.otaUrl;
   }catch(e){}
 }
 
@@ -520,7 +626,6 @@ static void runGithubOtaUpdate(bool wipeStudyFiles) {
     gfx->print("Do NOT power off!");
     gfx->drawRect(6, 46, 148, 12, uiSecondary());
 
-    // Remove temporary voice recording before flashing
     if (LittleFS.exists("/rec.wav")) LittleFS.remove("/rec.wav");
 
     int lastPct = -1;
@@ -571,7 +676,7 @@ static void runGithubOtaUpdate(bool wipeStudyFiles) {
 }
 
 // =============================================================================
-// Auto-Check GitHub Release on Wi-Fi Connect (installs automatically if newer)
+// Auto-Check GitHub Release on Wi-Fi Connect
 // =============================================================================
 static void autoCheckGithubRelease() {
     if (!cfg.autoOtaUpdate || cfg.otaUrl.length() < 12) return;
@@ -580,7 +685,6 @@ static void autoCheckGithubRelease() {
     String remoteSig = fetchRemoteReleaseSig(cfg.otaUrl);
     if (remoteSig.length() <= 2) return;
 
-    // First-time baseline: record current release signature without re-flashing
     if (cfg.lastOtaSig.length() == 0) {
         settingsSaveOtaSig(remoteSig);
         return;
@@ -606,16 +710,29 @@ static void setupWebRoutes() {
         s_server.send_P(200, "text/html", WEBUI_HTML);
     });
 
-    s_server.on("/api/ai", HTTP_POST, []() {
-        if (s_server.hasArg("key")) {
-            settingsSaveAi(s_server.arg("key"), s_server.arg("model"));
-        }
+    s_server.on("/api/stt", HTTP_POST, []() {
+        String url = s_server.arg("url");
+        String key = s_server.arg("key");
+        String mod = s_server.arg("model");
+        url.trim(); key.trim(); mod.trim();
+        settingsSaveStt(url, key, mod);
+        s_server.send(200, "text/plain", "OK");
+    });
+
+    s_server.on("/api/llm", HTTP_POST, []() {
+        String url = s_server.arg("url");
+        String key = s_server.arg("key");
+        String mod = s_server.arg("model");
+        url.trim(); key.trim(); mod.trim();
+        settingsSaveLlm(url, key, mod);
         s_server.send(200, "text/plain", "OK");
     });
 
     s_server.on("/api/otaurl", HTTP_POST, []() {
         if (s_server.hasArg("url")) {
-            settingsSaveOtaUrl(s_server.arg("url"));
+            String u = s_server.arg("url");
+            u.trim();
+            settingsSaveOtaUrl(u);
             settingsSaveOtaSig("");
         }
         s_server.send(200, "text/plain", "OK");
@@ -626,6 +743,12 @@ static void setupWebRoutes() {
                       ",\"total\":" + String((unsigned)LittleFS.totalBytes()) +
                       ",\"bat\":" + String((unsigned)halGetBatteryPercent()) +
                       ",\"volts\":\"" + String(halGetBatteryVoltage(), 2) + "\"" +
+                      ",\"sttUrl\":\"" + jsonEscape(cfg.sttUrl) + "\"" +
+                      ",\"sttModel\":\"" + jsonEscape(cfg.sttModel) + "\"" +
+                      ",\"hasSttKey\":" + String(cfg.sttKey.length() >= 4 ? "true" : "false") +
+                      ",\"llmUrl\":\"" + jsonEscape(cfg.llmUrl) + "\"" +
+                      ",\"llmModel\":\"" + jsonEscape(cfg.llmModel) + "\"" +
+                      ",\"hasLlmKey\":" + String(cfg.llmKey.length() >= 4 ? "true" : "false") +
                       ",\"otaUrl\":\"" + jsonEscape(cfg.otaUrl) + "\"}";
         s_server.send(200, "application/json", json);
     });
