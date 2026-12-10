@@ -41,6 +41,8 @@ void settingsSave();
 void settingsSaveWifi(const String& ssid, const String& pass);
 void settingsClearWifi();
 void settingsSaveAi(const String& key, const String& model);
+void settingsSaveOtaUrl(const String& url);
+void settingsSaveOtaSig(const String& sig);
 void settingsResetDefaults();
 
 uint16_t pageMemLoad(const String& path);
