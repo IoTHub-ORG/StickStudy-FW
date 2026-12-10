@@ -641,8 +641,19 @@ void settingsLoad() {
     cfg.buzzerOn        = s_prefs.getBool("buzzer", true);
     cfg.pomFocusMin     = s_prefs.getUChar("pomFocus", 25);
     cfg.pomBreakMin     = s_prefs.getUChar("pomBreak", 5);
-    cfg.groqApiKey      = s_prefs.getString("aiKey", "");
-    cfg.groqModel       = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
+
+    // Migrate old single-key NVS ("aiKey"/"aiMod") seamlessly if new keys aren't set yet
+    String legacyKey    = s_prefs.getString("aiKey", "");
+    String legacyMod    = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
+
+    cfg.sttUrl          = s_prefs.getString("sttUrl", "https://api.groq.com/openai/v1/audio/transcriptions");
+    cfg.sttKey          = s_prefs.getString("sttKey", legacyKey);
+    cfg.sttModel        = s_prefs.getString("sttMod", "whisper-large-v3-turbo");
+
+    cfg.llmUrl          = s_prefs.getString("llmUrl", "https://api.groq.com/openai/v1/chat/completions");
+    cfg.llmKey          = s_prefs.getString("llmKey", legacyKey);
+    cfg.llmModel        = s_prefs.getString("llmMod", legacyMod);
+
     // Tuned M5StickC Plus2 SPM1423 defaults: Gain 8x, Slot0(L), 16S, CLK 0, DATA 34, Gate 1200
     cfg.micGain         = s_prefs.getUChar("micGain", 8);
     cfg.micClkPin       = s_prefs.getUChar("micClk", 0);
@@ -650,6 +661,7 @@ void settingsLoad() {
     cfg.micChannel      = s_prefs.getUChar("micCh", 1);
     cfg.micDsr16        = s_prefs.getBool("micDsr", true);
     cfg.micMinPeak      = s_prefs.getUShort("micGate", 1200);
+
     cfg.otaUrl          = s_prefs.getString("otaUrl",
         "https://github.com/IoTHub-ORG/StickStudy-FW/releases/latest/download/StickStudy-m5stack-cplus2-M5Launcher.bin");
     cfg.lastOtaSig      = s_prefs.getString("otaSig", "");
@@ -707,12 +719,25 @@ void settingsClearWifi() {
     settingsSaveWifi("", "");
 }
 
-void settingsSaveAi(const String& key, const String& model) {
-    cfg.groqApiKey = key;
-    cfg.groqModel  = model.length() ? model : "openai/gpt-oss-20b";
+void settingsSaveStt(const String& url, const String& key, const String& model) {
+    if (url.length() > 0)   cfg.sttUrl   = url;
+    if (key.length() > 0)   cfg.sttKey   = key;   // Keep existing key if blank
+    if (model.length() > 0) cfg.sttModel = model;
     s_prefs.begin("stickstudy", false);
-    s_prefs.putString("aiKey", cfg.groqApiKey);
-    s_prefs.putString("aiMod", cfg.groqModel);
+    s_prefs.putString("sttUrl", cfg.sttUrl);
+    s_prefs.putString("sttKey", cfg.sttKey);
+    s_prefs.putString("sttMod", cfg.sttModel);
+    s_prefs.end();
+}
+
+void settingsSaveLlm(const String& url, const String& key, const String& model) {
+    if (url.length() > 0)   cfg.llmUrl   = url;
+    if (key.length() > 0)   cfg.llmKey   = key;   // Keep existing key if blank
+    if (model.length() > 0) cfg.llmModel = model;
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putString("llmUrl", cfg.llmUrl);
+    s_prefs.putString("llmKey", cfg.llmKey);
+    s_prefs.putString("llmMod", cfg.llmModel);
     s_prefs.end();
 }
 
