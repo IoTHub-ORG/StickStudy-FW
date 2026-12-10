@@ -99,10 +99,13 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   <label>Quick Preset (auto-fills URL &amp; Model)</label>
   <select id="llmPreset" onchange="applyLlmPreset()">
     <option value="">-- Choose Preset or Edit Manually --</option>
+    <option value="gemini_lite">Google Gemini: gemini-3.5-flash-lite (Free)</option>
+    <option value="gemma4">Google Gemma 4: gemma-4-31b-it (14.4K/day Free)</option>
     <option value="gemini_flash">Google Gemini: gemini-3.8-flash (Free)</option>
     <option value="groq_20b">Groq: openai/gpt-oss-20b (Free)</option>
     <option value="groq_120b">Groq: openai/gpt-oss-120b (Free)</option>
     <option value="groq_qwen">Groq: qwen/qwen3.8-27b (Free)</option>
+    <option value="cerebras">Cerebras: qwen-3-32b (1M tok/day Free)</option>
     <option value="openrouter">OpenRouter: Free Model (:free)</option>
     <option value="local">Local LAN Ollama / LM Studio</option>
   </select>
@@ -111,7 +114,7 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   <div class="row">
     <div>
       <label>LLM Model ID</label>
-      <input id="llmMod" placeholder="gemini-3.8-flash">
+      <input id="llmMod" placeholder="gemini-3.5-flash-lite">
     </div>
     <div>
       <label>LLM API Key (blank = keep)</label>
@@ -239,10 +242,13 @@ function applySttPreset(){
 function applyLlmPreset(){
   const p = document.getElementById('llmPreset').value;
   const presets = {
+    gemini_lite:  ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemini-3.5-flash-lite'],
+    gemma4:       ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemma-4-31b-it'],
     gemini_flash: ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemini-3.8-flash'],
     groq_20b:     ['https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-20b'],
     groq_120b:    ['https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b'],
     groq_qwen:    ['https://api.groq.com/openai/v1/chat/completions', 'qwen/qwen3.8-27b'],
+    cerebras:     ['https://api.cerebras.ai/v1/chat/completions', 'qwen-3-32b'],
     openrouter:   ['https://openrouter.ai/api/v1/chat/completions', 'google/gemma-4-31b-it:free'],
     local:        ['http://192.168.1.100:11434/v1/chat/completions', 'llama3.2']
   };
@@ -554,32 +560,70 @@ static String jsonEscape(const String& s) {
 }
 
 // =============================================================================
-// Fetch ETag + Content-Length signature of the latest GitHub .bin release
+// Resolve GitHub 302 redirect using GET (preserves GET-signed CDN URL!)
 // =============================================================================
-static String fetchRemoteReleaseSig(const String& url) {
-    if (WiFi.status() != WL_CONNECTED || !url.startsWith("http")) return "";
+static String resolveGithubCdnUrl(const String& startUrl, String& outSig) {
+    outSig = "";
+    if (WiFi.status() != WL_CONNECTED || !startUrl.startsWith("http")) return "";
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(12);
+    String currentUrl = startUrl;
+    String tagHint = "";
 
-    HTTPClient http;
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    http.setTimeout(12000);
-    const char* hdrKeys[] = { "ETag", "Last-Modified", "Content-Length" };
-    http.collectHeaders(hdrKeys, 3);
+    for (int hop = 0; hop < 4; hop++) {
+        WiFiClientSecure client;
+        client.setInsecure();
+        client.setTimeout(15);
 
-    if (!http.begin(client, url)) return "";
-    int code = http.sendRequest("HEAD");
-    String sig = "";
-    if (code == 200) {
-        String etag = http.header("ETag");
-        String lmod = http.header("Last-Modified");
-        String clen = http.header("Content-Length");
-        etag.replace("\"", "");
-        sig = etag + "|" + lmod + "|" + clen;
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+        http.setTimeout(15000);
+        const char* hdrKeys[] = { "Location", "ETag", "Last-Modified", "Content-Length" };
+        http.collectHeaders(hdrKeys, 4);
+
+        if (!http.begin(client, currentUrl)) return "";
+        int code = http.GET();
+
+        if (code == 301 || code == 302 || code == 307 || code == 308) {
+            String loc = http.header("Location");
+            http.end();
+            if (loc.length() < 8) return "";
+
+            int dlIdx = loc.indexOf("/releases/download/");
+            if (dlIdx >= 0) {
+                tagHint = loc.substring(dlIdx + 19);
+                int sl = tagHint.indexOf('/');
+                if (sl > 0) tagHint = tagHint.substring(0, sl);
+            }
+
+            if (loc.startsWith("/")) {
+                int slash = currentUrl.indexOf('/', 8);
+                String origin = (slash > 0) ? currentUrl.substring(0, slash) : currentUrl;
+                currentUrl = origin + loc;
+            } else {
+                currentUrl = loc;
+            }
+            continue;
+        }
+
+        if (code == 200) {
+            String etag = http.header("ETag");
+            String lmod = http.header("Last-Modified");
+            String clen = http.header("Content-Length");
+            etag.replace("\"", "");
+            outSig = tagHint + "|" + etag + "|" + lmod + "|" + clen;
+            http.end();
+            return currentUrl;
+        }
+
+        http.end();
+        return "";
     }
-    http.end();
+    return "";
+}
+
+static String fetchRemoteReleaseSig(const String& url) {
+    String sig;
+    resolveGithubCdnUrl(url, sig);
     return sig;
 }
 
@@ -610,8 +654,6 @@ static void runGithubOtaUpdate(bool wipeStudyFiles) {
     }
 
     g_sleepInhibit = true;
-    String newSig = fetchRemoteReleaseSig(cfg.otaUrl);
-
     uint16_t bgMain = uiBg();
     uint16_t prim = uiPrimary();
 
@@ -620,13 +662,29 @@ static void runGithubOtaUpdate(bool wipeStudyFiles) {
     gfx->setTextSize(1);
     gfx->setTextColor(uiText(), bgMain);
     gfx->setCursor(6, 18);
-    gfx->print("Fetching latest .bin...");
+    gfx->print("Resolving GitHub CDN...");
     gfx->setTextColor(COL_GRAY, bgMain);
     gfx->setCursor(6, 30);
     gfx->print("Do NOT power off!");
     gfx->drawRect(6, 46, 148, 12, uiSecondary());
 
     if (LittleFS.exists("/rec.wav")) LittleFS.remove("/rec.wav");
+
+    String newSig;
+    String directUrl = resolveGithubCdnUrl(cfg.otaUrl, newSig);
+    if (directUrl.length() < 12) {
+        halBeep(400, 120);
+        uiDrawMessage("OTA Failed", "Cannot reach release", "Check Public Repo/URL", COL_RED);
+        delay(2000);
+        g_sleepInhibit = false;
+        halResetIdleTimer();
+        return;
+    }
+
+    gfx->fillRect(6, 18, 150, 10, bgMain);
+    gfx->setTextColor(uiText(), bgMain);
+    gfx->setCursor(6, 18);
+    gfx->print("Downloading & Flashing");
 
     int lastPct = -1;
     httpUpdate.onProgress([&](int cur, int total) {
@@ -642,16 +700,18 @@ static void runGithubOtaUpdate(bool wipeStudyFiles) {
         gfx->printf("Flashing: %3d%% (%uKB)  ", pct, (unsigned)(cur / 1024));
     });
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(30);
-    httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    httpUpdate.rebootOnUpdate(false);
-
-    t_httpUpdate_return ret = httpUpdate.update(client, cfg.otaUrl);
+    t_httpUpdate_return ret;
+    {
+        WiFiClientSecure client;
+        client.setInsecure();
+        client.setTimeout(30);
+        httpUpdate.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+        httpUpdate.rebootOnUpdate(false);
+        ret = httpUpdate.update(client, directUrl);
+    }
 
     if (ret == HTTP_UPDATE_OK) {
-        if (newSig.length() > 2) {
+        if (newSig.length() > 3) {
             settingsSaveOtaSig(newSig);
         }
         if (wipeStudyFiles) {
@@ -683,7 +743,7 @@ static void autoCheckGithubRelease() {
 
     uiDrawMessage("GitHub OTA", "Checking for update...", "", uiPrimary());
     String remoteSig = fetchRemoteReleaseSig(cfg.otaUrl);
-    if (remoteSig.length() <= 2) return;
+    if (remoteSig.length() <= 3) return;
 
     if (cfg.lastOtaSig.length() == 0) {
         settingsSaveOtaSig(remoteSig);
