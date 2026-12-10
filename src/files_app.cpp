@@ -231,9 +231,9 @@ static void openImageViewer(const FileEntry& fe) {
             if (showHud) {
                 const char* mStr = (mode == 0) ? "ZOOM" : (mode == 1 ? "PAN-X" : "PAN-Y");
                 gfx->fillRect(0, 0, 88, 11, COL_BLACK);
-                gfx->drawRect(0, 0, 88, 11, themeAccentDim());
+                gfx->drawRect(0, 0, 88, 11, uiSecondary());
                 gfx->setTextSize(1);
-                gfx->setTextColor(themeAccent(), COL_BLACK);
+                gfx->setTextColor(uiPrimary(), COL_BLACK);
                 gfx->setCursor(3, 2);
                 gfx->printf("%s %s", mStr, z.label);
 
@@ -247,7 +247,7 @@ static void openImageViewer(const FileEntry& fe) {
                     int16_t vh = std::max<int16_t>(3, (int16_t)((int32_t)SCREEN_H * (mh - 2) / effH));
                     int16_t vx = mx + 1 + (int16_t)((int32_t)s_panX * (mw - 2 - vw) / std::max<int16_t>(1, maxPanX));
                     int16_t vy = my + 1 + (int16_t)((int32_t)s_panY * (mh - 2 - vh) / std::max<int16_t>(1, maxPanY));
-                    gfx->drawRect(vx, vy, vw, vh, themeAccent());
+                    gfx->drawRect(vx, vy, vw, vh, uiPrimary());
                 }
 
                 gfx->fillRect(0, SCREEN_H - 9, SCREEN_W, 9, COL_BLACK);
@@ -304,17 +304,18 @@ static void openImageViewer(const FileEntry& fe) {
 }
 
 // =============================================================================
-// Clean Word-Wrap .TXT Reader (3px line spacing + 1x/2x Font Zoom + Page Memory)
+// Context-Preserving Word-Wrap .TXT Reader
+// - 4 roomy lines at 1x (14px pitch, 24 chars) or 3 lines at 2x (19px pitch)
+// - Pressing Next Page carries the previous page's LAST line to the TOP line!
+// - Hold Btn B scrolls 1 line at a time; exact line position saved in NVS
 // =============================================================================
-static std::vector<size_t> buildPageIndex(const String& content, int cols, int rows) {
-    std::vector<size_t> starts;
-    starts.push_back(0);
-
+static std::vector<size_t> buildTextLines(const String& content, int cols) {
+    std::vector<size_t> lines;
     size_t pos = 0;
     size_t len = content.length();
-    int row = 0;
 
     while (pos < len) {
+        lines.push_back(pos);
         size_t lineStart = pos;
         size_t lastSpace = (size_t)-1;
         int col = 0;
@@ -333,29 +334,29 @@ static std::vector<size_t> buildPageIndex(const String& content, int cols, int r
         } else {
             while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
-
-        row++;
-        if (row >= rows && pos < len) {
-            starts.push_back(pos);
-            row = 0;
-        }
     }
-    return starts;
+    if (lines.empty()) lines.push_back(0);
+    return lines;
 }
 
-static void renderTextPage(const String& content, size_t startOffset, uint8_t textSize, int cols, int rows) {
-    gfx->fillRect(0, BODY_Y, SCREEN_W, BODY_H, COL_BLACK);
+static void renderTextLinesWindow(const String& content, const std::vector<size_t>& lines,
+                                  int topLine, uint8_t textSize, int cols, int rows) {
+    uint16_t bgMain = uiBg();
+    uint16_t txtCol = uiText();
+    uint16_t prim   = uiPrimary();
+    uint16_t sec    = uiSecondary();
+
+    gfx->fillRect(0, BODY_Y, SCREEN_W, BODY_H, bgMain);
     gfx->setTextSize(textSize);
-    gfx->setTextColor(COL_WHITE, COL_BLACK);
 
-    int linePitch = (textSize == 1) ? 11 : 19; // 3px gap between every line
-    int yBase = BODY_Y + 3;
+    int linePitch  = (textSize == 1) ? 14 : 19; // Spacious 6px vertical gap in 1x mode
+    int yBase      = BODY_Y + 3;
+    size_t len     = content.length();
+    int totalLines = (int)lines.size();
 
-    size_t pos = startOffset;
-    size_t len = content.length();
-
-    for (int row = 0; row < rows && pos < len; row++) {
-        size_t lineStart = pos;
+    for (int r = 0; r < rows && (topLine + r) < totalLines; r++) {
+        size_t lineStart = lines[topLine + r];
+        size_t pos = lineStart;
         size_t lastSpace = (size_t)-1;
         int col = 0;
 
@@ -371,9 +372,6 @@ static void renderTextPage(const String& content, size_t startOffset, uint8_t te
         if (col == cols && pos < len && content[pos] != '\n' && content[pos] != ' ' &&
             lastSpace != (size_t)-1 && lastSpace > lineStart) {
             lineEnd = lastSpace;
-            pos = lastSpace + 1;
-        } else {
-            while (pos < len && content[pos] == ' ' && col == cols) pos++;
         }
 
         String line;
@@ -381,8 +379,26 @@ static void renderTextPage(const String& content, size_t startOffset, uint8_t te
             char c = content[i];
             if (c != '\n') line += c;
         }
-        gfx->setCursor(4, yBase + row * linePitch);
-        gfx->print(line);
+
+        int16_t yPos = yBase + r * linePitch;
+        if (line.startsWith("---") || line.startsWith("===")) {
+            gfx->drawFastHLine(4, yPos + 4, SCREEN_W - 12, sec);
+        } else {
+            bool isHeading = line.startsWith("Q:") || line.startsWith("#") || line.startsWith("Ch");
+            gfx->setTextColor(isHeading ? prim : txtCol, bgMain);
+            gfx->setCursor(4, yPos);
+            gfx->print(line);
+        }
+    }
+
+    // Right-edge scroll track & proportional thumb
+    if (totalLines > rows) {
+        int trackH = BODY_H - 6;
+        int thumbH = std::max(6, (rows * trackH) / totalLines);
+        int maxTop = totalLines - rows;
+        int thumbY = BODY_Y + 3 + ((topLine * (trackH - thumbH)) / std::max(1, maxTop));
+        gfx->drawFastVLine(SCREEN_W - 2, BODY_Y + 3, trackH, sec);
+        gfx->fillRect(SCREEN_W - 3, thumbY, 2, thumbH, prim);
     }
 }
 
@@ -407,53 +423,70 @@ static void openTextReader(const FileEntry& fe) {
     raw = "";
 
     uint8_t textSize = 1;
-    int cols = 25;
-    int rows = 5;
-    auto pages = buildPageIndex(content, cols, rows);
-    uint16_t totalPages = pages.size();
-    if (totalPages == 0) totalPages = 1;
+    int cols = 24;
+    int rows = 4; // 4 roomy lines at 14px spacing; 1 line carries over per page
+    auto lines = buildTextLines(content, cols);
+    int totalLines = (int)lines.size();
 
-    uint16_t curPage = pageMemLoad(fe.path);
-    if (curPage >= totalPages) curPage = 0;
+    int topLine = (int)pageMemLoad(fe.path);
+    if (topLine < 0 || topLine >= totalLines) topLine = 0;
+    if (totalLines > rows && topLine > totalLines - rows) topLine = totalLines - rows;
 
     bool redraw = true;
     while (true) {
+        totalLines = (int)lines.size();
+        int step = std::max(1, rows - 1); // Carry previous page's last line to top of next page
+        int totalPages = (totalLines <= rows) ? 1 : (1 + (totalLines - rows + step - 1) / step);
+        int curPage = (topLine == 0) ? 1 : (1 + (topLine + step - 1) / step);
+        if (curPage > totalPages) curPage = totalPages;
+
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            gfx->fillScreen(uiBg());
             uiDrawHeader(fe.name.c_str());
-            renderTextPage(content, pages[curPage], textSize, cols, rows);
+            renderTextLinesWindow(content, lines, topLine, textSize, cols, rows);
             char foot[32];
-            snprintf(foot, sizeof(foot), "P%u/%u A:%ux B:Nx C:Pr", curPage + 1, totalPages, textSize);
+            snprintf(foot, sizeof(foot), "P%d/%d A:%ux B:Nx C:Pr", curPage, totalPages, textSize);
             uiDrawFooter(foot);
         }
 
         BtnEvent ev = halPollButtons();
         if (ev == BTN_B_SHORT) {
-            if (curPage + 1 < totalPages) {
-                curPage++;
-                pageMemSave(fe.path, curPage);
+            // Advance by (rows - 1) lines so the bottom line remains visible at the top
+            if (topLine + rows < totalLines) {
+                topLine += step;
+                if (topLine > totalLines - rows) topLine = totalLines - rows;
+                pageMemSave(fe.path, (uint16_t)topLine);
+                redraw = true;
+            }
+        } else if (ev == BTN_B_LONG) {
+            // Single-line micro-scroll
+            if (topLine + rows < totalLines) {
+                topLine++;
+                pageMemSave(fe.path, (uint16_t)topLine);
                 redraw = true;
             }
         } else if (ev == BTN_C_SHORT) {
-            if (curPage > 0) {
-                curPage--;
-                pageMemSave(fe.path, curPage);
+            // Go back by (rows - 1) lines preserving 1-line context overlap
+            if (topLine > 0) {
+                topLine -= step;
+                if (topLine < 0) topLine = 0;
+                pageMemSave(fe.path, (uint16_t)topLine);
                 redraw = true;
             }
         } else if (ev == BTN_A_SHORT) {
-            size_t curOffset = pages[curPage];
+            size_t curOffset = lines[topLine];
             textSize = (textSize == 1) ? 2 : 1;
-            cols = (textSize == 1) ? 25 : 12;
-            rows = (textSize == 1) ? 5 : 3;
-            pages = buildPageIndex(content, cols, rows);
-            totalPages = pages.size();
-            if (totalPages == 0) totalPages = 1;
-            curPage = 0;
-            for (uint16_t i = 0; i < totalPages; i++) {
-                if (pages[i] <= curOffset) curPage = i;
+            cols = (textSize == 1) ? 24 : 12;
+            rows = (textSize == 1) ? 4 : 3;
+            lines = buildTextLines(content, cols);
+            totalLines = (int)lines.size();
+            topLine = 0;
+            for (int i = 0; i < totalLines; i++) {
+                if (lines[i] <= curOffset) topLine = i;
                 else break;
             }
+            if (totalLines > rows && topLine > totalLines - rows) topLine = totalLines - rows;
             halBeep(1500, 15);
             redraw = true;
         } else if (ev == BTN_A_LONG) {
@@ -463,7 +496,7 @@ static void openTextReader(const FileEntry& fe) {
             delay(650);
             redraw = true;
         } else if (ev == BTN_C_LONG) {
-            pageMemSave(fe.path, curPage);
+            pageMemSave(fe.path, (uint16_t)topLine);
             return;
         }
         halCheckIdleAndSleep();
@@ -483,7 +516,10 @@ static std::vector<FileEntry> loadAllFiles() {
                 fe.path = String(f.path());
                 if (!fe.path.startsWith("/")) fe.path = String(dirPath) + "/" + fe.path;
                 fe.path.replace("//", "/");
-                if (fe.path == "/routine.txt") { f = dir.openNextFile(); continue; }
+                if (fe.path == "/routine.txt" || fe.path == "/rec.wav") {
+                    f = dir.openNextFile();
+                    continue;
+                }
                 int slash = fe.path.lastIndexOf('/');
                 fe.name = (slash >= 0) ? fe.path.substring(slash + 1) : fe.path;
                 fe.size = f.size();
@@ -518,13 +554,15 @@ static void showFileActionMenu(const FileEntry& fe) {
     while (true) {
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            uint16_t prim   = uiPrimary();
+            gfx->fillScreen(bgMain);
             uiDrawHeader(fe.name.c_str());
             for (int i = 0; i < 4; i++) {
                 int y = BODY_Y + 4 + i * 13;
                 bool act = (i == sel);
-                uint16_t bg = act ? themeAccent() : COL_BLACK;
-                uint16_t fg = act ? COL_BLACK : (i == 2 ? COL_RED : COL_WHITE);
+                uint16_t bg = act ? prim : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : (i == 2 ? COL_RED : uiText());
                 gfx->fillRoundRect(4, y, SCREEN_W - 8, 11, 2, bg);
                 gfx->setTextColor(fg, bg);
                 gfx->setCursor(8, y + 2);
@@ -574,12 +612,14 @@ void appFilesRun() {
 
         if (redraw) {
             redraw = false;
-            gfx->fillScreen(COL_BLACK);
+            uint16_t bgMain = uiBg();
+            uint16_t prim   = uiPrimary();
+            gfx->fillScreen(bgMain);
             uiDrawHeader("Files & Formulas");
 
             if (list.empty()) {
                 gfx->setTextSize(1);
-                gfx->setTextColor(COL_GRAY, COL_BLACK);
+                gfx->setTextColor(COL_GRAY, bgMain);
                 gfx->setCursor(10, 26);
                 gfx->print("No study files yet!");
                 gfx->setCursor(10, 40);
@@ -597,8 +637,8 @@ void appFilesRun() {
                     const auto& fe = list[idx];
                     int y = BODY_Y + 2 + i * 11;
                     bool act = (idx == sel);
-                    uint16_t bg = act ? themeAccent() : COL_BLACK;
-                    uint16_t fg = act ? COL_BLACK : (fe.isPinned ? COL_YELLOW : COL_WHITE);
+                    uint16_t bg = act ? prim : bgMain;
+                    uint16_t fg = act ? uiContrastOn(bg) : (fe.isPinned ? COL_YELLOW : uiText());
 
                     gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
                     gfx->setTextColor(fg, bg);
