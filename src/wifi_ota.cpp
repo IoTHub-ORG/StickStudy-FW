@@ -64,8 +64,6 @@ static const char WEBUI_HTML[] PROGMEM = R"rawliteral(
   <div class="bar"><div id="fsBar"></div></div>
 </div>
 
-<div class="card">
-
 
 <div class="card">
   <h2>0. AI Tutor Key (Groq Free API)</h2>
