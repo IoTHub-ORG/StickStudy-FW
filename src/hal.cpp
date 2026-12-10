@@ -644,6 +644,13 @@ void settingsLoad() {
     cfg.buzzerOn        = s_prefs.getBool("buzzer", true);
     cfg.pomFocusMin     = s_prefs.getUChar("pomFocus", 25);
     cfg.pomBreakMin     = s_prefs.getUChar("pomBreak", 5);
+    cfg.micGain         = s_prefs.getUChar("micGain", 12);
+    cfg.micClkPin       = s_prefs.getUChar("micClk", 0);
+    cfg.micDataPin      = s_prefs.getUChar("micDat", 34);
+    cfg.micChannel      = s_prefs.getUChar("micCh", 0);
+    cfg.micDsr16        = s_prefs.getBool("micDsr", true);
+    cfg.micMinPeak      = s_prefs.getUShort("micGate", 300);
+
     s_prefs.end();
 
     if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
@@ -653,6 +660,9 @@ void settingsLoad() {
     if (cfg.colTextIdx >= PALETTE_COUNT) cfg.colTextIdx = 10;
     if (cfg.colBgIdx >= PALETTE_COUNT) cfg.colBgIdx = 15;
     if (cfg.idleMode > IDLE_SCREEN_SAVER) cfg.idleMode = IDLE_SCREEN_SAVER;
+    if (cfg.micGain < 2 || cfg.micGain > 32) cfg.micGain = 12;
+    if (cfg.micChannel > 2) cfg.micChannel = 0;
+
 }
 
 void settingsSave() {
@@ -672,6 +682,13 @@ void settingsSave() {
     s_prefs.putBool("buzzer", cfg.buzzerOn);
     s_prefs.putUChar("pomFocus", cfg.pomFocusMin);
     s_prefs.putUChar("pomBreak", cfg.pomBreakMin);
+    s_prefs.putUChar("micGain", cfg.micGain);
+    s_prefs.putUChar("micClk", cfg.micClkPin);
+    s_prefs.putUChar("micDat", cfg.micDataPin);
+    s_prefs.putUChar("micCh", cfg.micChannel);
+    s_prefs.putBool("micDsr", cfg.micDsr16);
+    s_prefs.putUShort("micGate", cfg.micMinPeak);
+
     s_prefs.end();
 }
 
