@@ -54,11 +54,13 @@ enum AppId : uint8_t {
     APP_OTA,
     APP_FILES,
     APP_ROUTINE,
+    APP_AI,
     APP_CALC,
     APP_POMODORO,
     APP_CLOCK,
     APP_SETTINGS
 };
+
 
 enum IdleMode : uint8_t {
     IDLE_DIRECT_SLEEP = 0,
@@ -125,6 +127,10 @@ struct DeviceSettings {
     uint16_t sleepSec;        // 0=Off, 30, 60, 180, 300
     bool bootWifiAsk;
     bool buzzerOn;
-    uint8_t pomFocusMin;      // 10, 15, 25, 45
-    uint8_t pomBreakMin;      // 3, 5, 10
+    
+    uint8_t pomFocusMin;
+    uint8_t pomBreakMin;
+    String groqApiKey;
+    String groqModel;
 };
+
