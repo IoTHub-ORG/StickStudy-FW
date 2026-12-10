@@ -40,6 +40,7 @@ void settingsLoad();
 void settingsSave();
 void settingsSaveWifi(const String& ssid, const String& pass);
 void settingsClearWifi();
+void settingsSaveAi(const String& key, const String& model);
 void settingsResetDefaults();
 
 uint16_t pageMemLoad(const String& path);
