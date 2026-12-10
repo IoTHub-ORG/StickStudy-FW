@@ -132,5 +132,12 @@ struct DeviceSettings {
     uint8_t pomBreakMin;
     String groqApiKey;
     String groqModel;
+    uint8_t micGain;          // 2, 4, 8, 12, 16, 24, 32
+    uint8_t micClkPin;        // Default 0 (SPM1423 CLK)
+    uint8_t micDataPin;       // Default 34 (SPM1423 DATA)
+    uint8_t micChannel;       // 0=Auto, 1=Slot0(L), 2=Slot1(R)
+    bool micDsr16;            // true=16S (2.0MHz), false=8S (1.0MHz)
+    uint16_t micMinPeak;      // Silence gate (0=Off, 300..2000)
 };
+
 
