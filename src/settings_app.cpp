@@ -302,7 +302,7 @@ static void runTimeUtcMenu() {
 
 void appSettingsRun() {
     static const uint16_t SLEEP_OPTS[5] = { 0, 30, 60, 180, 300 };
-    static const int ITEM_COUNT = 17;
+    static const int ITEM_COUNT = 18;
 
     int sel = 0;
     int top = 0;
@@ -349,14 +349,15 @@ void appSettingsRun() {
                         break;
                     case 7:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
                     case 8:  snprintf(line, sizeof(line), "Lock Screen Now"); break;
-                    case 9:  snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
-                    case 10: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
-                    case 11: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
-                    case 12: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
-                    case 13: snprintf(line, sizeof(line), "Reboot Device"); break;
-                    case 14: snprintf(line, sizeof(line), "Power Off"); break;
-                    case 15: snprintf(line, sizeof(line), "Reset Settings Only"); break;
-                    case 16: snprintf(line, sizeof(line), "Format Study Files"); break;
+                    case 9:  snprintf(line, sizeof(line), "Auto FW Update: %s", cfg.autoOtaUpdate ? "ON" : "OFF"); break;
+                    case 10: snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
+                    case 11: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
+                    case 12: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
+                    case 13: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
+                    case 14: snprintf(line, sizeof(line), "Reboot Device"); break;
+                    case 15: snprintf(line, sizeof(line), "Power Off"); break;
+                    case 16: snprintf(line, sizeof(line), "Reset Settings Only"); break;
+                    case 17: snprintf(line, sizeof(line), "Format Study Files"); break;
                 }
                 gfx->print(line);
             }
@@ -413,17 +414,21 @@ void appSettingsRun() {
                     halEnterPocketLock();
                     break;
                 case 9:
-                    cfg.bootWifiAsk = !cfg.bootWifiAsk;
+                    cfg.autoOtaUpdate = !cfg.autoOtaUpdate;
                     settingsSave();
                     break;
                 case 10:
-                    cfg.buzzerOn = !cfg.buzzerOn;
+                    cfg.bootWifiAsk = !cfg.bootWifiAsk;
                     settingsSave();
                     break;
                 case 11:
-                    wifiScanAndPick();
+                    cfg.buzzerOn = !cfg.buzzerOn;
+                    settingsSave();
                     break;
                 case 12:
+                    wifiScanAndPick();
+                    break;
+                case 13:
                     if (uiConfirmDialog("Forget Wi-Fi", "Clear saved Wi-Fi?")) {
                         settingsClearWifi();
                         WiFi.disconnect(true);
@@ -431,20 +436,20 @@ void appSettingsRun() {
                         delay(900);
                     }
                     break;
-                case 13:
+                case 14:
                     ESP.restart();
                     break;
-                case 14:
+                case 15:
                     halPowerOff();
                     break;
-                case 15:
+                case 16:
                     if (uiConfirmDialog("Reset Config", "Reset UI, Mic & Wi-Fi?")) {
                         settingsResetDefaults();
                         uiDrawMessage("Settings", "Defaults restored!", "Study files safe.", COL_GREEN);
                         delay(900);
                     }
                     break;
-                case 16:
+                case 17:
                     if (uiConfirmDialog("Format LittleFS", "Erase ALL study files?")) {
                         LittleFS.format();
                         LittleFS.begin(true);
