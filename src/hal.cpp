@@ -139,7 +139,7 @@ bool rtcReadFromHardware() {
     uint8_t rYear = Wire.read();
     (void)rWday;
 
-    if (rSec & 0x80) return false; // VL flag set (clock uninitialized)
+    if (rSec & 0x80) return false;
 
     int sec  = bcd2dec(rSec & 0x7F);
     int min  = bcd2dec(rMin & 0x7F);
@@ -244,9 +244,6 @@ void halInit() {
     ledcWrite(LEDC_CH_BUZ, 0);
 
     settingsLoad();
-     cfg.groqApiKey      = s_prefs.getString("aiKey", "");
-     cfg.groqModel       = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
-
     rtcReadFromHardware();
 
     g_fsReady = LittleFS.begin(true);
@@ -344,7 +341,7 @@ BtnEvent halPollButtons() {
 }
 
 // =============================================================================
-// Pocket Lock Screen (live RTC time + date + Hold Btn A unlock)
+// Pocket Lock Screen
 // =============================================================================
 void halEnterPocketLock() {
     g_locked = true;
@@ -430,7 +427,7 @@ void halEnterPocketLock() {
 }
 
 // =============================================================================
-// Low-Power Cute Animated Screen Saver & Clock (80 MHz CPU, auto deep-sleep)
+// Low-Power Cute Animated Screen Saver & Clock
 // =============================================================================
 void halEnterScreenSaver(bool autoSleepAfter) {
     static const char* WDAYS[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -443,7 +440,7 @@ void halEnterScreenSaver(bool autoSleepAfter) {
     uint32_t startMs = millis();
     uint32_t lastAnimMs = 0;
     uint16_t frame = 0;
-    uint8_t animStyle = 0; // 0 = Happy Blinking Mochi, 1 = Sleepy zZz Mochi
+    uint8_t animStyle = 0;
     int prevSec = -1;
     int prevMin = -1;
 
@@ -636,21 +633,27 @@ void settingsLoad() {
     cfg.colSecondaryIdx = s_prefs.getUChar("cSec", 12);
     cfg.colTextIdx      = s_prefs.getUChar("cTxt", 10);
     cfg.colBgIdx        = s_prefs.getUChar("cBg", 15);
-    cfg.utcOffsetMin    = s_prefs.getShort("utcMin", 330); // Default UTC+05:30
-    cfg.kbGridMode      = s_prefs.getBool("kbGrid", true); // Default 2D Grid (B-H, C-V)
+    cfg.utcOffsetMin    = s_prefs.getShort("utcMin", 330);
+    cfg.kbGridMode      = s_prefs.getBool("kbGrid", true);
     cfg.idleMode        = s_prefs.getUChar("idleMd", IDLE_SCREEN_SAVER);
     cfg.sleepSec        = s_prefs.getUShort("sleepSec", 180);
     cfg.bootWifiAsk     = s_prefs.getBool("bootWifi", true);
     cfg.buzzerOn        = s_prefs.getBool("buzzer", true);
     cfg.pomFocusMin     = s_prefs.getUChar("pomFocus", 25);
     cfg.pomBreakMin     = s_prefs.getUChar("pomBreak", 5);
-    cfg.micGain         = s_prefs.getUChar("micGain", 12);
+    cfg.groqApiKey      = s_prefs.getString("aiKey", "");
+    cfg.groqModel       = s_prefs.getString("aiMod", "openai/gpt-oss-20b");
+    // Tuned M5StickC Plus2 SPM1423 defaults: Gain 8x, Slot0(L), 16S, CLK 0, DATA 34, Gate 1200
+    cfg.micGain         = s_prefs.getUChar("micGain", 8);
     cfg.micClkPin       = s_prefs.getUChar("micClk", 0);
     cfg.micDataPin      = s_prefs.getUChar("micDat", 34);
-    cfg.micChannel      = s_prefs.getUChar("micCh", 0);
+    cfg.micChannel      = s_prefs.getUChar("micCh", 1);
     cfg.micDsr16        = s_prefs.getBool("micDsr", true);
-    cfg.micMinPeak      = s_prefs.getUShort("micGate", 300);
-
+    cfg.micMinPeak      = s_prefs.getUShort("micGate", 1200);
+    cfg.otaUrl          = s_prefs.getString("otaUrl",
+        "https://github.com/IoTHub-ORG/StickStudy-FW/releases/latest/download/StickStudy-m5stack-cplus2-M5Launcher.bin");
+    cfg.lastOtaSig      = s_prefs.getString("otaSig", "");
+    cfg.autoOtaUpdate   = s_prefs.getBool("autoOta", true);
     s_prefs.end();
 
     if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
@@ -660,9 +663,8 @@ void settingsLoad() {
     if (cfg.colTextIdx >= PALETTE_COUNT) cfg.colTextIdx = 10;
     if (cfg.colBgIdx >= PALETTE_COUNT) cfg.colBgIdx = 15;
     if (cfg.idleMode > IDLE_SCREEN_SAVER) cfg.idleMode = IDLE_SCREEN_SAVER;
-    if (cfg.micGain < 2 || cfg.micGain > 32) cfg.micGain = 12;
-    if (cfg.micChannel > 2) cfg.micChannel = 0;
-
+    if (cfg.micGain < 2 || cfg.micGain > 32) cfg.micGain = 8;
+    if (cfg.micChannel > 2) cfg.micChannel = 1;
 }
 
 void settingsSave() {
@@ -688,7 +690,7 @@ void settingsSave() {
     s_prefs.putUChar("micCh", cfg.micChannel);
     s_prefs.putBool("micDsr", cfg.micDsr16);
     s_prefs.putUShort("micGate", cfg.micMinPeak);
-
+    s_prefs.putBool("autoOta", cfg.autoOtaUpdate);
     s_prefs.end();
 }
 
@@ -714,6 +716,19 @@ void settingsSaveAi(const String& key, const String& model) {
     s_prefs.end();
 }
 
+void settingsSaveOtaUrl(const String& url) {
+    cfg.otaUrl = url;
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putString("otaUrl", cfg.otaUrl);
+    s_prefs.end();
+}
+
+void settingsSaveOtaSig(const String& sig) {
+    cfg.lastOtaSig = sig;
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putString("otaSig", cfg.lastOtaSig);
+    s_prefs.end();
+}
 
 void settingsResetDefaults() {
     s_prefs.begin("stickstudy", false);
