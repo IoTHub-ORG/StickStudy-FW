@@ -44,6 +44,8 @@ void settingsSaveStt(const String& url, const String& key, const String& model);
 void settingsSaveLlm(const String& url, const String& key, const String& model);
 void settingsSaveOtaUrl(const String& url);
 void settingsSaveOtaSig(const String& sig);
+void settingsSaveImu();
+void settingsResetImu();
 void settingsResetDefaults();
 
 uint16_t pageMemLoad(const String& path);
