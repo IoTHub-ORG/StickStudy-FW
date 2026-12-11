@@ -7,6 +7,7 @@
 #include "routine_app.h"
 #include "ai_app.h"
 #include "airmouse_app.h"
+#include "radar_app.h"
 #include "calc_app.h"
 #include "pomodoro_app.h"
 #include "settings_app.h"
@@ -23,10 +24,11 @@ static const MenuItem MAIN_MENU[] = {
     { APP_ROUTINE,  "Routine",  "Daily Tasks & Check"  },
     { APP_AI,       "AI",       "Voice Doubt Tutor"    },
     { APP_AIRMOUSE, "AirMouse", "BT Mouse & Gestures"  },
+    { APP_RADAR,    "Radar",    "60GHz Desk & Actions" },
     { APP_CALC,     "Calc",     "Grid Math Calculator" },
     { APP_POMODORO, "Pomodoro", "Focus Sprint Timer"   },
     { APP_CLOCK,    "Clock",    "Live Time & Saver"    },
-    { APP_SETTINGS, "Settings", "UI, IMU, Mic, Power"  }
+    { APP_SETTINGS, "Settings", "UI, IMU, Radar, Mic"  }
 };
 static const int MENU_COUNT = sizeof(MAIN_MENU) / sizeof(MAIN_MENU[0]);
 
@@ -139,12 +141,17 @@ void loop() {
             case APP_ROUTINE:  appRoutineRun();            break;
             case APP_AI:       appAiRun();                 break;
             case APP_AIRMOUSE: appAirMouseRun();           break;
+            case APP_RADAR:    appRadarRun();              break;
             case APP_CALC:     appCalcRun();               break;
             case APP_POMODORO: appPomodoroRun();           break;
             case APP_CLOCK:    halEnterScreenSaver(false); break;
             case APP_SETTINGS: appSettingsRun();           break;
             default: break;
         }
+        s_menuRedraw = true;
+    }
+
+    if (radarPollBackground()) {
         s_menuRedraw = true;
     }
 
