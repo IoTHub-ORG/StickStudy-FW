@@ -4,6 +4,7 @@
 #include "wifi_ota.h"
 #include "ai_app.h"
 #include "imu.h"
+#include "radar_app.h"
 #include <WiFi.h>
 
 static void runCustomColorsMenu() {
@@ -185,6 +186,117 @@ static void runImuSettingsMenu() {
                 default:
                     return;
             }
+            redraw = true;
+        }
+        halCheckIdleAndSleep();
+        delay(12);
+    }
+}
+
+static void runRadarSettingsMenu() {
+    static const uint8_t PIN_OPTS[5] = { 32, 33, 25, 26, 36 };
+    static const uint16_t CD_OPTS[4] = { 500, 1500, 3000, 5000 };
+    static const int COUNT = 10;
+
+    int sel = 0;
+    int top = 0;
+    bool redraw = true;
+
+    while (true) {
+        if (redraw) {
+            redraw = false;
+            uint16_t bgMain = uiBg();
+            gfx->fillScreen(bgMain);
+            uiDrawHeader("60GHz Radar");
+
+            const int VISIBLE = 5;
+            if (sel < top) top = sel;
+            if (sel >= top + VISIBLE) top = sel - VISIBLE + 1;
+
+            for (int i = 0; i < VISIBLE && (top + i) < COUNT; i++) {
+                int idx = top + i;
+                int y = BODY_Y + 2 + i * 11;
+                bool act = (idx == sel);
+                uint16_t bg = act ? uiPrimary() : bgMain;
+                uint16_t fg = act ? uiContrastOn(bg) : uiText();
+                gfx->fillRect(2, y, SCREEN_W - 4, 10, bg);
+                gfx->setTextColor(fg, bg);
+                gfx->setCursor(4, y + 1);
+
+                char line[30];
+                switch (idx) {
+                    case 0: snprintf(line, sizeof(line), "Radar Sensing: %s", cfg.radarEnabled ? "ON" : "OFF"); break;
+                    case 1: snprintf(line, sizeof(line), "Calibrate Radar >"); break;
+                    case 2: snprintf(line, sizeof(line), "Trigger: %s", radarTrigModeName(cfg.radarTrigMode)); break;
+                    case 3: snprintf(line, sizeof(line), "TD Pin: GPIO %u", cfg.radarTdPin); break;
+                    case 4: snprintf(line, sizeof(line), "PD Pin: GPIO %u", cfg.radarPdPin); break;
+                    case 5: snprintf(line, sizeof(line), "Polarity: %s", cfg.radarActiveLow ? "Active LOW" : "Active HIGH"); break;
+                    case 6: snprintf(line, sizeof(line), "Invert Dir: %s", cfg.radarInvertDir ? "YES" : "NO"); break;
+                    case 7: snprintf(line, sizeof(line), "Cooldown: %ums", cfg.radarCooldownMs); break;
+                    case 8: snprintf(line, sizeof(line), "Auto-Wake: %s", cfg.radarAutoWake ? "ON" : "OFF"); break;
+                    default: snprintf(line, sizeof(line), "< Back"); break;
+                }
+                gfx->print(line);
+            }
+            uiDrawFooter("A:Toggle/Cal H-C:Back");
+        }
+
+        BtnEvent ev = halPollButtons();
+        if (ev == BTN_B_SHORT) { sel = (sel + 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_SHORT) { sel = (sel + COUNT - 1) % COUNT; redraw = true; }
+        else if (ev == BTN_C_LONG) return;
+        else if (ev == BTN_A_SHORT) {
+            halBeep(1500, 15);
+            switch (sel) {
+                case 0:
+                    cfg.radarEnabled = !cfg.radarEnabled;
+                    if (cfg.radarEnabled) radarInit();
+                    break;
+                case 1:
+                    radarRunCalibrate();
+                    break;
+                case 2:
+                    cfg.radarTrigMode = (cfg.radarTrigMode + 1) % 4;
+                    break;
+                case 3: {
+                    int n = 0;
+                    for (int k = 0; k < 5; k++) {
+                        if (PIN_OPTS[k] == cfg.radarTdPin) { n = (k + 1) % 5; break; }
+                    }
+                    cfg.radarTdPin = PIN_OPTS[n];
+                    radarInit();
+                    break;
+                }
+                case 4: {
+                    int n = 0;
+                    for (int k = 0; k < 5; k++) {
+                        if (PIN_OPTS[k] == cfg.radarPdPin) { n = (k + 1) % 5; break; }
+                    }
+                    cfg.radarPdPin = PIN_OPTS[n];
+                    radarInit();
+                    break;
+                }
+                case 5:
+                    cfg.radarActiveLow = !cfg.radarActiveLow;
+                    break;
+                case 6:
+                    cfg.radarInvertDir = !cfg.radarInvertDir;
+                    break;
+                case 7: {
+                    int n = 0;
+                    for (int k = 0; k < 4; k++) {
+                        if (CD_OPTS[k] == cfg.radarCooldownMs) { n = (k + 1) % 4; break; }
+                    }
+                    cfg.radarCooldownMs = CD_OPTS[n];
+                    break;
+                }
+                case 8:
+                    cfg.radarAutoWake = !cfg.radarAutoWake;
+                    break;
+                default:
+                    return;
+            }
+            settingsSaveRadar();
             redraw = true;
         }
         halCheckIdleAndSleep();
@@ -393,7 +505,7 @@ static void runTimeUtcMenu() {
 
 void appSettingsRun() {
     static const uint16_t SLEEP_OPTS[5] = { 0, 30, 60, 180, 300 };
-    static const int ITEM_COUNT = 19;
+    static const int ITEM_COUNT = 20;
 
     int sel = 0;
     int top = 0;
@@ -426,30 +538,31 @@ void appSettingsRun() {
                     case 0:  snprintf(line, sizeof(line), "Brightness: %u%%", cfg.brightness); break;
                     case 1:  snprintf(line, sizeof(line), "UI Colors >"); break;
                     case 2:  snprintf(line, sizeof(line), "MPU6886 IMU >"); break;
-                    case 3:  snprintf(line, sizeof(line), "Microphone >"); break;
-                    case 4:  snprintf(line, sizeof(line), "Time & UTC (%s)", rtcFormatUtcOffset(cfg.utcOffsetMin).substring(3).c_str()); break;
-                    case 5:  snprintf(line, sizeof(line), "Keys: %s", cfg.kbGridMode ? "2D (B-H C-V)" : "1D (Linear)"); break;
-                    case 6: {
+                    case 3:  snprintf(line, sizeof(line), "60GHz Radar >"); break;
+                    case 4:  snprintf(line, sizeof(line), "Microphone >"); break;
+                    case 5:  snprintf(line, sizeof(line), "Time & UTC (%s)", rtcFormatUtcOffset(cfg.utcOffsetMin).substring(3).c_str()); break;
+                    case 6:  snprintf(line, sizeof(line), "Keys: %s", cfg.kbGridMode ? "2D (B-H C-V)" : "1D (Linear)"); break;
+                    case 7: {
                         const char* im = (cfg.idleMode == IDLE_SCREEN_SAVER) ? "Saver" :
                                          (cfg.idleMode == IDLE_POCKET_LOCK ? "Lock" : "Sleep");
                         snprintf(line, sizeof(line), "Idle Mode: %s", im);
                         break;
                     }
-                    case 7:
+                    case 8:
                         if (cfg.sleepSec == 0) snprintf(line, sizeof(line), "Auto-Sleep: OFF");
                         else snprintf(line, sizeof(line), "Auto-Sleep: %us", cfg.sleepSec);
                         break;
-                    case 8:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
-                    case 9:  snprintf(line, sizeof(line), "Lock Screen Now"); break;
-                    case 10: snprintf(line, sizeof(line), "Auto FW Update: %s", cfg.autoOtaUpdate ? "ON" : "OFF"); break;
-                    case 11: snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
-                    case 12: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
-                    case 13: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
-                    case 14: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
-                    case 15: snprintf(line, sizeof(line), "Reboot Device"); break;
-                    case 16: snprintf(line, sizeof(line), "Power Off"); break;
-                    case 17: snprintf(line, sizeof(line), "Reset Settings Only"); break;
-                    case 18: snprintf(line, sizeof(line), "Format Study Files"); break;
+                    case 9:  snprintf(line, sizeof(line), "Start Screen Saver"); break;
+                    case 10: snprintf(line, sizeof(line), "Lock Screen Now"); break;
+                    case 11: snprintf(line, sizeof(line), "Auto FW Update: %s", cfg.autoOtaUpdate ? "ON" : "OFF"); break;
+                    case 12: snprintf(line, sizeof(line), "Boot Wi-Fi Ask: %s", cfg.bootWifiAsk ? "ON" : "OFF"); break;
+                    case 13: snprintf(line, sizeof(line), "Buzzer Sound: %s", cfg.buzzerOn ? "ON" : "OFF"); break;
+                    case 14: snprintf(line, sizeof(line), "Change Wi-Fi"); break;
+                    case 15: snprintf(line, sizeof(line), "Forget Wi-Fi (Safe)"); break;
+                    case 16: snprintf(line, sizeof(line), "Reboot Device"); break;
+                    case 17: snprintf(line, sizeof(line), "Power Off"); break;
+                    case 18: snprintf(line, sizeof(line), "Reset Settings Only"); break;
+                    case 19: snprintf(line, sizeof(line), "Format Study Files"); break;
                 }
                 gfx->print(line);
             }
@@ -480,20 +593,23 @@ void appSettingsRun() {
                     runImuSettingsMenu();
                     break;
                 case 3:
-                    runMicSettingsMenu();
+                    runRadarSettingsMenu();
                     break;
                 case 4:
-                    runTimeUtcMenu();
+                    runMicSettingsMenu();
                     break;
                 case 5:
+                    runTimeUtcMenu();
+                    break;
+                case 6:
                     cfg.kbGridMode = !cfg.kbGridMode;
                     settingsSave();
                     break;
-                case 6:
+                case 7:
                     cfg.idleMode = (cfg.idleMode + 1) % 3;
                     settingsSave();
                     break;
-                case 7: {
+                case 8: {
                     int next = 0;
                     for (int k = 0; k < 5; k++) {
                         if (SLEEP_OPTS[k] == cfg.sleepSec) { next = (k + 1) % 5; break; }
@@ -502,28 +618,28 @@ void appSettingsRun() {
                     settingsSave();
                     break;
                 }
-                case 8:
+                case 9:
                     halEnterScreenSaver(false);
                     break;
-                case 9:
+                case 10:
                     halEnterPocketLock();
                     break;
-                case 10:
+                case 11:
                     cfg.autoOtaUpdate = !cfg.autoOtaUpdate;
                     settingsSave();
                     break;
-                case 11:
+                case 12:
                     cfg.bootWifiAsk = !cfg.bootWifiAsk;
                     settingsSave();
                     break;
-                case 12:
+                case 13:
                     cfg.buzzerOn = !cfg.buzzerOn;
                     settingsSave();
                     break;
-                case 13:
+                case 14:
                     wifiScanAndPick();
                     break;
-                case 14:
+                case 15:
                     if (uiConfirmDialog("Forget Wi-Fi", "Clear saved Wi-Fi?")) {
                         settingsClearWifi();
                         WiFi.disconnect(true);
@@ -531,20 +647,20 @@ void appSettingsRun() {
                         delay(900);
                     }
                     break;
-                case 15:
+                case 16:
                     ESP.restart();
                     break;
-                case 16:
+                case 17:
                     halPowerOff();
                     break;
-                case 17:
+                case 18:
                     if (uiConfirmDialog("Reset Config", "Reset UI, IMU & Wi-Fi?")) {
                         settingsResetDefaults();
                         uiDrawMessage("Settings", "Defaults restored!", "Study files safe.", COL_GREEN);
                         delay(900);
                     }
                     break;
-                case 18:
+                case 19:
                     if (uiConfirmDialog("Format LittleFS", "Erase ALL study files?")) {
                         LittleFS.format();
                         LittleFS.begin(true);
