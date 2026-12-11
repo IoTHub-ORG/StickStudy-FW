@@ -1,5 +1,6 @@
 #include "hal.h"
 #include "imu.h"
+#include "radar_app.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -247,6 +248,7 @@ void halInit() {
     settingsLoad();
     rtcReadFromHardware();
     imuInit();
+    if (cfg.radarEnabled) radarInit();
 
     g_fsReady = LittleFS.begin(true);
     if (g_fsReady && !LittleFS.exists("/formulas")) {
@@ -339,11 +341,6 @@ BtnEvent halPollButtons() {
             return BTN_C_LONG;
         }
     }
-
-    // Check Hands-Free Kinetic Gestures when active
-    BtnEvent gest = imuPollGesture();
-    if (gest != BTN_NONE) return gest;
-
     return BTN_NONE;
 }
 
@@ -702,6 +699,17 @@ void settingsLoad() {
     cfg.imuTiltThresh   = s_prefs.getUChar("imuTilt", 22);
     cfg.airMouseSpeed   = s_prefs.getUChar("amSpd", 2);
     cfg.handsFreeBoot   = s_prefs.getBool("hfBoot", false);
+
+    // 60GHz Radar defaults -> Grove port GPIO 32 (TD) & GPIO 33 (PD)
+    cfg.radarEnabled    = s_prefs.getBool("radEn", false);
+    cfg.radarTdPin      = s_prefs.getUChar("radTd", 32);
+    cfg.radarPdPin      = s_prefs.getUChar("radPd", 33);
+    cfg.radarActiveLow  = s_prefs.getBool("radALow", true);
+    cfg.radarInvertDir  = s_prefs.getBool("radInv", false);
+    cfg.radarTrigMode   = s_prefs.getUChar("radTrg", 1);
+    cfg.radarAction     = s_prefs.getUChar("radAct", 1);
+    cfg.radarCooldownMs = s_prefs.getUShort("radCd", 1500);
+    cfg.radarAutoWake   = s_prefs.getBool("radWake", true);
     s_prefs.end();
 
     if (cfg.themeIdx >= THEME_COUNT) cfg.themeIdx = 0;
@@ -715,6 +723,9 @@ void settingsLoad() {
     if (cfg.micChannel > 2) cfg.micChannel = 1;
     if (cfg.imuTiltThresh < 12 || cfg.imuTiltThresh > 45) cfg.imuTiltThresh = 22;
     if (cfg.airMouseSpeed < 1 || cfg.airMouseSpeed > 4) cfg.airMouseSpeed = 2;
+    if (cfg.radarTrigMode > 3) cfg.radarTrigMode = 1;
+    if (cfg.radarAction >= RACT_COUNT) cfg.radarAction = 1;
+    if (cfg.radarCooldownMs < 200 || cfg.radarCooldownMs > 10000) cfg.radarCooldownMs = 1500;
 }
 
 void settingsSave() {
@@ -764,6 +775,20 @@ void settingsSaveImu() {
 void settingsResetImu() {
     applyDefaultImuValues();
     settingsSaveImu();
+}
+
+void settingsSaveRadar() {
+    s_prefs.begin("stickstudy", false);
+    s_prefs.putBool("radEn", cfg.radarEnabled);
+    s_prefs.putUChar("radTd", cfg.radarTdPin);
+    s_prefs.putUChar("radPd", cfg.radarPdPin);
+    s_prefs.putBool("radALow", cfg.radarActiveLow);
+    s_prefs.putBool("radInv", cfg.radarInvertDir);
+    s_prefs.putUChar("radTrg", cfg.radarTrigMode);
+    s_prefs.putUChar("radAct", cfg.radarAction);
+    s_prefs.putUShort("radCd", cfg.radarCooldownMs);
+    s_prefs.putBool("radWake", cfg.radarAutoWake);
+    s_prefs.end();
 }
 
 void settingsSaveWifi(const String& ssid, const String& pass) {
