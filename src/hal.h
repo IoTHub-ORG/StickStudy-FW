@@ -46,6 +46,7 @@ void settingsSaveOtaUrl(const String& url);
 void settingsSaveOtaSig(const String& sig);
 void settingsSaveImu();
 void settingsResetImu();
+void settingsSaveRadar();
 void settingsResetDefaults();
 
 uint16_t pageMemLoad(const String& path);
