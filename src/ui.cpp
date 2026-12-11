@@ -127,7 +127,15 @@ void uiDrawAppIcon(AppId app, int16_t x, int16_t y, uint16_t c) {
             gfx->drawFastVLine(x + 20, y + 3, 5, COL_YELLOW);
             break;
 
-
+        
+        case APP_RADAR:
+            gfx->drawCircle(x + 12, y + 12, 9, fg);
+            gfx->drawCircle(x + 12, y + 12, 5, uiSecondary());
+            gfx->fillCircle(x + 12, y + 12, 2, COL_GREEN);
+            gfx->drawLine(x + 12, y + 12, x + 19, y + 6, COL_YELLOW);
+            break;
+        
+        
         case APP_AIRMOUSE:
             // Wireless Air Mouse + gyro tilt arc icon
             gfx->drawRoundRect(x + 7, y + 4, 10, 15, 4, fg);
