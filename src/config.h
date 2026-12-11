@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "2.3"
+#define FW_VERSION "2.4"
 #define SCREEN_W 160
 #define SCREEN_H 82
 
@@ -56,6 +56,7 @@ enum AppId : uint8_t {
     APP_ROUTINE,
     APP_AI,
     APP_AIRMOUSE,
+    APP_RADAR,
     APP_CALC,
     APP_POMODORO,
     APP_CLOCK,
@@ -160,4 +161,15 @@ struct DeviceSettings {
     uint8_t imuTiltThresh;    // Gesture trigger angle in degrees (15..40)
     uint8_t airMouseSpeed;    // BT Air Mouse speed multiplier (1..4)
     bool handsFreeBoot;       // Remember global hands-free gesture toggle
+
+    // 60GHz BGT60LTR11AIP Radar Settings (Grove Port Default: TD=G32, PD=G33)
+    bool radarEnabled;        // Background sensing ON/OFF
+    uint8_t radarTdPin;       // Default GPIO 32 (Grove Yellow)
+    uint8_t radarPdPin;       // Default GPIO 33 (Grove White)
+    bool radarActiveLow;      // Default true (Infineon TD is Active-LOW)
+    bool radarInvertDir;      // Invert Approaching/Departing PD logic
+    uint8_t radarTrigMode;    // 0=Any, 1=Approach, 2=Depart, 3=DoubleWave
+    uint8_t radarAction;      // 0..17 (RadarAction enum)
+    uint16_t radarCooldownMs; // 500, 1500, 3000, 5000 ms
+    bool radarAutoWake;       // Auto-wake display on trigger
 };
