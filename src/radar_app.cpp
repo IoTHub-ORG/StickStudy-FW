@@ -108,13 +108,14 @@ bool radarActionNeedsBle(uint8_t act) {
 // Hardware Pin Init & Digital Read (BGT60LTR11AIP Standalone TD & PD Pins)
 // =============================================================================
 void radarInit() {
-    pinMode(cfg.radarTdPin, INPUT_PULLUP);
-    pinMode(cfg.radarPdPin, INPUT_PULLUP);
+    pinMode(cfg.radarTdPin, INPUT);
+    pinMode(cfg.radarPdPin, INPUT);
     pinMode(RADAR_LED_PIN, OUTPUT);
     digitalWrite(RADAR_LED_PIN, LOW);
     s_radarReady = true;
     s_prevTarget = false;
 }
+
 
 RadarState radarRead() {
     if (!s_radarReady) radarInit();
