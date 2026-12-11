@@ -119,7 +119,8 @@ bool imuInit() {
 
     enforceOrthonormalBasis();
     g_imuReady = true;
-    g_handsFreeGestures = cfg.handsFreeBoot;
+    g_handsFreeGestures = false; // Gestures are Bluetooth-only, never local OS
+
     return true;
 }
 
